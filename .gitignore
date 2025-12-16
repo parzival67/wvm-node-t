@@ -1,0 +1,52 @@
+# Build output
+/build/
+/*.elf
+/*.bin
+/*.map
+
+# ESP-IDF specific
+sdkconfig.old
+sdkconfig
+sdkconfig.defaults
+*.pyc
+__pycache__/
+*.log
+
+# CMake files
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+Makefile
+
+# VSCode
+.vscode/
+
+# CLion/JetBrains IDE
+.idea/
+*.iml
+
+# Misc
+*.swp
+*.swo
+*.bak
+*.tmp
+
+# Component build output
+components/*/build/
+
+# Python virtual environments
+venv/
+.env/
+
+# Generated files
+*.generated.*
+
+# Test output
+/test_output/
+
+# Ignore firmware images
+*.hex
+*.img
+
+# Ignore ESP-IDF managed directories
+managed_components/
