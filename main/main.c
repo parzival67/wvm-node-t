@@ -12,6 +12,7 @@
 #include "lwip/netdb.h"
 #include "esp_timer.h"
 #include "driver/spi_master.h"
+#include "driver/gpio.h"
 #include "iis3dwb_reg.h"
 #include "iis3dwb_port.h"
 
@@ -21,7 +22,7 @@
 #define WIFI_SSID           "WINSDC-9"
 #define WIFI_PASSWORD       "123456789"
 
-#define STATIC_IP           "192.168.137.61"
+#define STATIC_IP           "192.168.137.62"
 #define GATEWAY_IP          "192.168.137.1"
 #define NETMASK             "255.255.255.0"
 
@@ -39,6 +40,7 @@ static iis3dwb_fs_xl_t g_full_scale = IIS3DWB_4g;
 #define IIS3DWB_MISO  8
 #define IIS3DWB_SCLK  7
 #define IIS3DWB_CS    3
+#define LED_BUILTIN   21  // GPIO21 for XIAO Seeed Studio ESP32S3 (inverted logic: LOW=on, HIGH=off)
 #define FIFO_BATCH_SIZE 512
 
 // ===============================================
@@ -106,11 +108,13 @@ static void event_handler(void* arg, esp_event_base_t event_base, int32_t event_
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         wifi_connected = false;
         streaming_enabled = false;
+        gpio_set_level(LED_BUILTIN, 1);
         printf("[WIFI] Disconnected — will retry in 5 seconds\n");
     } 
     else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t* event = (ip_event_got_ip_t*) event_data;
         wifi_connected = true;
+        gpio_set_level(LED_BUILTIN, 0);  // Turn LED on when connected
         printf("[WIFI] CONNECTED! IP: " IPSTR " (Static: %s)\n", 
                IP2STR(&event->ip_info.ip), STATIC_IP);
     }
@@ -119,13 +123,20 @@ static void event_handler(void* arg, esp_event_base_t event_base, int32_t event_
 void wifi_reconnect_task(void *pvParameters) {
     while (1) {
         if (!wifi_connected) {
-            vTaskDelay(pdMS_TO_TICKS(5000));
+            // Blink LED while disconnected
+            gpio_set_level(LED_BUILTIN, 0);
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            gpio_set_level(LED_BUILTIN, 1);
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            
             if (!wifi_connected) {
                 printf("[WIFI] Attempting reconnect...\n");
                 esp_wifi_connect();
             }
         } else {
-            vTaskDelay(pdMS_TO_TICKS(1000));
+            // When connected, ensure LED stays on
+            gpio_set_level(LED_BUILTIN, 0);
+            vTaskDelay(pdMS_TO_TICKS(10000));
         }
     }
 }
@@ -341,6 +352,19 @@ void app_main(void) {
     printf("\n=== IIS3DWB 26.7kHz WiFi Streamer — STATIC IP READY ===\n");
 
     ESP_ERROR_CHECK(nvs_flash_init());
+    
+    // Initialize LED GPIO
+    gpio_config_t io_conf = {
+        .pin_bit_mask = (1ULL << LED_BUILTIN),
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&io_conf);
+    gpio_set_level(LED_BUILTIN, 1);  // Start with LED off (inverted logic)
+    printf("[LED] Initialized on GPIO %d\n", LED_BUILTIN);
+    
     wifi_init();
     iis3dwb_spi_init();
 
