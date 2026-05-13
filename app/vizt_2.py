@@ -1,9 +1,8 @@
 """
-IIS3DWB Live Monitor + FFT Analytics - FINAL FULLY WORKING VERSION
-- Fixed Axes toggle works perfectly
-- Time series Y-axis fully free for zoom/pan when Fixed Axes unchecked
-- Crosshairs snap exactly to nearest data point on both plots
-- All previous bugs fixed
+IIS3DWB Live Monitor + FFT Analytics
+- Power-managed firmware support (IDLE / STREAMING states)
+- Connection monitor using firmware STATUS command
+- Fixed Axes toggle, crosshairs, peak detection
 """
 
 import dearpygui.dearpygui as dpg
@@ -23,7 +22,7 @@ import sys
 # ===============================================
 # CONFIG / DEFAULTS
 # ===============================================
-ESP_CONTROL_IP = "127.0.0.1"
+ESP_CONTROL_IP = "192.168.137.61"
 TCP_PORT       = 8888
 UDP_PORT       = 12345
 
@@ -57,6 +56,9 @@ SPECTRAL_BANDS = [
 # GLOBALS
 # ===============================================
 running = False
+conn_monitor_running = False
+last_ping_ms = None
+firmware_state = "--"
 data_queue = queue.Queue(maxsize=256)
 
 t_data = deque(maxlen=MAX_POINTS)
@@ -106,34 +108,51 @@ def resource_path(relative_path):
         base_path = os.path.abspath(".")
     return os.path.join(base_path, relative_path)
 
-def send_command(cmd):
+def send_command(cmd, quiet=False):
+    """Send a TCP command to the ESP32. Returns response string or empty on error.
+    Set quiet=True for background polls (suppresses console output)."""
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(1.0)
+        s.settimeout(2.0)
         s.connect((ESP_CONTROL_IP, TCP_PORT))
         s.sendall((cmd + "\n").encode())
-        resp = s.recv(128).decode(errors="ignore").strip()
+        resp = s.recv(256).decode(errors="ignore").strip()
         s.close()
-        print(f"[TCP] {cmd} → {resp}")
+        if not quiet:
+            print(f"[TCP] {cmd} → {resp}")
         return resp
+    except socket.timeout:
+        if not quiet:
+            print(f"[TCP TIMEOUT] {cmd}")
+        return ""
+    except ConnectionRefusedError:
+        if not quiet:
+            print(f"[TCP] Connection refused — is the ESP32 running?")
+        return ""
     except Exception as e:
-        print("[TCP ERROR]", e)
+        if not quiet:
+            print(f"[TCP ERROR] {cmd}: {e}")
         return ""
 
 def test_connection():
     ip = dpg.get_value("ip_input")
     port = dpg.get_value("port_input")
-    global ESP_CONTROL_IP, TCP_PORT
+    global ESP_CONTROL_IP, TCP_PORT, last_ping_ms
     ESP_CONTROL_IP = ip
     TCP_PORT = int(port)
-    
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(2.0)
-        s.connect((ESP_CONTROL_IP, TCP_PORT))
-        s.close()
-        update_status("✓ Connection OK", (100, 255, 100))
-        return True
+        start = time.time()
+        resp = send_command("STATUS")
+        ping_ms = (time.time() - start) * 1000.0
+        last_ping_ms = ping_ms
+        if resp:
+            update_firmware_state_display(resp)
+            update_status(f"✓ Connected — {resp}", (100, 255, 100))
+            update_conn_signal_display(last_ping_ms)
+            return True
+        else:
+            update_status("✗ Connection Failed: no response", (255, 100, 100))
+            return False
     except Exception as e:
         update_status(f"✗ Connection Failed: {e}", (255, 100, 100))
         return False
@@ -142,6 +161,54 @@ def update_status(msg, color=(255, 180, 100)):
     try:
         dpg.set_value("status_text", msg)
         dpg.configure_item("status_text", color=color)
+    except Exception:
+        pass
+
+
+def update_conn_signal_display(ping_ms):
+    try:
+        if ping_ms is None:
+            ping_txt = "--"
+            color = (200, 200, 200)
+        else:
+            ping_txt = f"{int(ping_ms)}"
+            if ping_ms < 50:
+                color = (100, 255, 100)
+            elif ping_ms < 100:
+                color = (180, 255, 100)
+            elif ping_ms < 200:
+                color = (255, 220, 100)
+            else:
+                color = (255, 150, 100)
+
+        if dpg.does_item_exist("conn_ping_txt"):
+            dpg.set_value("conn_ping_txt", ping_txt)
+            dpg.configure_item("conn_ping_txt", color=color)
+    except Exception:
+        pass
+
+def update_firmware_state_display(status_resp):
+    """Parse the firmware STATUS response and update the UI."""
+    global firmware_state
+    try:
+        # STATUS response format: "State: IDLE | WiFi: OK | FS: ±4g | Idle: 120s"
+        firmware_state = status_resp
+        state_str = "--"
+        state_color = (200, 200, 200)
+
+        if "STREAMING" in status_resp:
+            state_str = "STREAMING"
+            state_color = (100, 255, 100)
+        elif "IDLE" in status_resp:
+            state_str = "IDLE"
+            state_color = (255, 220, 100)
+        elif "ERROR" in status_resp or "DOWN" in status_resp:
+            state_str = "OFFLINE"
+            state_color = (255, 100, 100)
+
+        if dpg.does_item_exist("fw_state_txt"):
+            dpg.set_value("fw_state_txt", state_str)
+            dpg.configure_item("fw_state_txt", color=state_color)
     except Exception:
         pass
 
@@ -178,20 +245,82 @@ def fs_changed(sender, value):
 def start_streaming():
     global running
     resp = send_command("START")
-    running = True
     if "OK" in resp:
+        running = True
         update_status("Streaming...", (100, 255, 100))
+        update_firmware_state_display("STREAMING")
+    elif "ERROR" in resp:
+        update_status(f"Start failed: {resp}", (255, 100, 100))
     else:
-        update_status("Streaming (UDP listening)", (255, 200, 100))
+        # No response at all — still try to listen for UDP
+        running = True
+        update_status("Streaming (no TCP ack)", (255, 200, 100))
 
 def stop_streaming():
     global running
     running = False
     try:
-        send_command("STOP")
+        resp = send_command("STOP")
+        if "OK" in resp:
+            update_firmware_state_display("IDLE")
     except Exception:
         pass
+    # Drain any remaining packets from the queue
+    while not data_queue.empty():
+        try:
+            data_queue.get_nowait()
+        except queue.Empty:
+            break
     update_status("Stopped", (255, 150, 100))
+
+def query_status():
+    """Query the firmware STATUS and update the UI."""
+    try:
+        start = time.time()
+        resp = send_command("STATUS")
+        ping_ms = (time.time() - start) * 1000.0
+        global last_ping_ms
+        last_ping_ms = ping_ms
+        if resp:
+            update_firmware_state_display(resp)
+            update_conn_signal_display(ping_ms)
+            update_status(f"{resp}", (100, 255, 100))
+        else:
+            update_status("No response from device", (255, 100, 100))
+    except Exception as e:
+        update_status(f"STATUS failed: {e}", (255, 100, 100))
+
+# ===============================================
+# CONNECTION MONITOR (uses firmware STATUS command)
+# ===============================================
+
+def connection_monitor_thread():
+    """Background thread: periodically sends STATUS to the firmware
+    and updates ping / state display. Runs every 5 seconds.
+    Uses quiet=True to avoid spamming the console."""
+    global conn_monitor_running, last_ping_ms
+    prev_state = None
+    
+    while conn_monitor_running:
+        try:
+            start = time.time()
+            resp = send_command("STATUS", quiet=True)
+            ping_ms = (time.time() - start) * 1000.0
+            
+            if resp:
+                last_ping_ms = ping_ms
+                update_conn_signal_display(ping_ms)
+                update_firmware_state_display(resp)
+                # Only log on state change
+                if resp != prev_state:
+                    print(f"[MONITOR] {resp} (ping: {int(ping_ms)}ms)")
+                    prev_state = resp
+        except Exception as e:
+            print(f"[CONN MONITOR ERROR] {e}")
+        
+        # Poll every 5 seconds
+        time.sleep(5.0)
+
 
 # ===============================================
 # UDP / PROCESSING
@@ -428,6 +557,7 @@ dpg.bind_theme("sci")
 with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
     with dpg.group(horizontal=True):
         with dpg.child_window(width=380, height=-25):
+
             dpg.add_text("CONNECTION PARAMETERS", color=(100,200,255))
             dpg.bind_item_font(dpg.last_item(), font_bold)
             with dpg.group(horizontal=True):
@@ -435,10 +565,14 @@ with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
                 dpg.add_spacer(width=10)
                 dpg.add_input_int(label="Port", default_value=TCP_PORT, width=120, tag="port_input")
             with dpg.group(horizontal=True):
-                dpg.add_button(label="TEST CONNECTION", width=130, callback=test_connection)
+                dpg.add_button(label="TEST", width=55, callback=test_connection)
                 dpg.add_button(label="START", callback=start_streaming)
                 dpg.add_button(label="STOP", callback=stop_streaming)
-            
+                dpg.add_button(label="STATUS", callback=lambda: query_status())
+                dpg.add_spacer(width=5)
+                dpg.add_text("PING: ")
+                dpg.add_text("--", tag="conn_ping_txt", color=(162,222,255))
+                dpg.add_text("ms", color=(100,100,100))
             dpg.add_spacer(height=2)
             dpg.add_separator()
 
@@ -465,7 +599,6 @@ with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
                 dpg.add_text("FFT X-Scale:", color=(180,180,180))
                 dpg.add_radio_button(["Log", "Linear"], default_value="Log", horizontal=True, tag="fft_xscale_radio")
 
-            dpg.add_spacer(height=5)
             dpg.add_checkbox(label="Fixed Axes", default_value=True, tag="fixed_axes")
 
             dpg.add_spacer(height=2)
@@ -481,7 +614,6 @@ with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
                             label="Size", width=70, tag="cfg_nfft", callback=lambda s,a: update_freq_resolution())
                 dpg.add_text(default_value=f"fr={1.0/(DEFAULT_FFT_SIZE*DT):.2f} Hz", color=(162,222,255), tag="cfg_nfft_txt")
             
-            dpg.add_spacer(height=5)
             with dpg.group(horizontal=True):
                 dpg.add_text("Band(Hz):", color=(180,180,180))
                 dpg.add_slider_int(label="Min", default_value=1, min_value=1, max_value=13333, width=100, tag="freq_min_slider")
@@ -496,9 +628,9 @@ with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
                 dpg.add_checkbox(label="EN", tag="cfg_auto_peaks", default_value=True)
                 dpg.add_input_int(label="Max", default_value=3, width=80, tag="cfg_num_peaks")
                 dpg.add_spacer(width=5)
-                dpg.add_slider_float(label="Threshold", min_value=0.01, max_value=0.9, default_value=0.9, tag="cfg_peak_thresh", width=120)
+                dpg.add_slider_float(label="Threshold", min_value=0.01, max_value=0.9, default_value=0.9, tag="cfg_peak_thresh", width=80)
 
-            with dpg.table(tag="peaks_table", header_row=True, borders_innerH=True, borders_outerH=True, borders_innerV=True, borders_outerV=True, height=120):
+            with dpg.table(tag="peaks_table", header_row=True, borders_innerH=True, borders_outerH=True, borders_innerV=True, borders_outerV=True, height=80):
                 dpg.add_table_column(label="#", width_fixed=True, init_width_or_weight=30)
                 dpg.add_table_column(label="Frequency (Hz)", width_fixed=True, init_width_or_weight=120)
                 dpg.add_table_column(label="Magnitude (g)", width_fixed=True, init_width_or_weight=90)
@@ -525,7 +657,7 @@ with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
                     dpg.add_text("Kurtosis")
                     dpg.add_text("0.000", tag="metric_kurtosis_val")
 
-            dpg.add_spacer(height=8)
+            dpg.add_spacer(height=2)
             dpg.add_separator()
 
             dpg.add_text("SPECTRAL BANDS (Vel RMS mm/s)", color=(100,200,255))
@@ -577,6 +709,9 @@ dpg.set_primary_window("main", True)
 threading.Thread(target=udp_thread, daemon=True).start()
 threading.Thread(target=processing_thread, daemon=True).start()
 threading.Thread(target=analysis_thread, daemon=True).start()
+
+conn_monitor_running = True
+threading.Thread(target=connection_monitor_thread, daemon=True).start()
 
 update_sensitivity_display()
 update_freq_resolution()
@@ -700,7 +835,7 @@ while dpg.is_dearpygui_running():
 
             if fixed_axes:
                 fs_val = float(CURRENT_FS)
-                dpg.set_axis_limits("time_y", -fs_val, fs_val)
+                dpg.set_axis_limits("time_y", -fs_val - 1, fs_val + 1)
 
     # FFT Update
     with analysis_lock:
@@ -836,30 +971,6 @@ while dpg.is_dearpygui_running():
     except Exception:
         dpg.delete_item("time_crosshair_layer", children_only=True)
 
-
-    # === Snapped Crosshairs - Time Plot ===
-    # try:
-    #     if dpg.is_item_hovered("time_plot") and len(last_t_plot) > 2:
-    #         plot_pos = dpg.get_plot_mouse_pos()
-    #         if plot_pos is not None:
-    #             tx, ty = plot_pos
-    #             # Find nearest point
-    #             t_arr = np.array(last_t_plot)
-    #             idx = np.argmin(np.abs(t_arr - tx))
-    #             sx = last_t_plot[idx]
-    #             sy = last_d_plot[idx]
-
-    #             # Draw vertical line at sx (full height)
-    #             dpg.delete_item("time_crosshair_layer", children_only=True)
-    #             dpg.draw_line((sx, dpg.get_axis_limits("time_y")[0]), (sx, dpg.get_axis_limits("time_y")[1]), 
-    #                           color=(255,255,255,220), thickness=2, parent="time_crosshair_layer")
-    #             # Draw horizontal line at sy (full width)
-    #             dpg.draw_line((dpg.get_axis_limits("time_x")[0], sy), (dpg.get_axis_limits("time_x")[1], sy), 
-    #                           color=(255,255,255,220), thickness=2, parent="time_crosshair_layer")
-    #     else:
-    #         dpg.delete_item("time_crosshair_layer", children_only=True)
-    # except Exception:
-    #     dpg.delete_item("time_crosshair_layer", children_only=True)
 
     # Add these globals at the top (if not already)
     fft_annotation_tag = "fft_value_annotation"
