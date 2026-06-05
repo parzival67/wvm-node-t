@@ -9,8 +9,10 @@
 #include "iis3dwb_port.h"
 #include "iis3dwb_reg.h"
 #include "lwip/sockets.h"
+#include "nvs.h"
 #include "nvs_flash.h"
 #include <inttypes.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -86,6 +88,11 @@ static volatile uint64_t g_last_activity_us = 0;
 // ===============================================
 static volatile bool wifi_connected = false;
 static volatile bool streaming_enabled = false;
+struct sockaddr_in g_udp_dest = {
+    .sin_family = AF_INET,
+    .sin_addr.s_addr = 0,
+    .sin_port = 0
+};
 
 spi_device_handle_t iis3dwb_spi;
 static QueueHandle_t fifo_queue;
@@ -103,11 +110,50 @@ typedef struct __attribute__((packed)) {
 
 static fifo_packet_t g_packet;
 
+// ===============================================
+// SELF-TEST & CALIBRATION TYPES
+// ===============================================
+#define ST_MIN_MG  800.0f   // AN5444: minimum acceptable delta
+#define ST_MAX_MG  3200.0f  // AN5444: maximum acceptable delta
+#define ST_SAMPLES_DISCARD  10
+#define ST_SAMPLES_AVERAGE  5
+#define CAL_SAMPLES_DISCARD 20
+#define CAL_SAMPLES_AVERAGE 50
+#define NVS_CAL_NAMESPACE   "iis3dwb_cal"
+
+typedef struct {
+  bool passed;
+  float delta_x_mg;
+  float delta_y_mg;
+  float delta_z_mg;
+  char detail[256];
+} self_test_result_t;
+
+typedef struct {
+  bool success;
+  float offset_x_mg;
+  float offset_y_mg;
+  float offset_z_mg;
+  char detail[256];
+} calibration_result_t;
+
+// Calibration state (tracks whether offsets are active)
+static bool g_calibration_active = false;
+static float g_cal_offset_x_mg = 0;
+static float g_cal_offset_y_mg = 0;
+static float g_cal_offset_z_mg = 0;
+
 // Forward declarations
 static void sensor_start_streaming(stmdev_ctx_t *ctx);
 static void sensor_power_down(stmdev_ctx_t *ctx);
 static const char *state_to_string(system_state_t state);
 static int fs_to_int(iis3dwb_fs_xl_t fs);
+static self_test_result_t perform_self_test(stmdev_ctx_t *ctx);
+static calibration_result_t perform_calibration(stmdev_ctx_t *ctx);
+static void nvs_save_calibration(float x, float y, float z);
+static bool nvs_load_calibration(float *x, float *y, float *z);
+static void apply_offset_registers(stmdev_ctx_t *ctx, float x_mg, float y_mg,
+                                   float z_mg);
 
 // ===============================================
 // SENSOR INIT
@@ -399,19 +445,22 @@ void transmission_task(void *pvParameters) {
     vTaskDelete(NULL);
   }
 
-  struct sockaddr_in dest = {.sin_addr.s_addr = inet_addr(UDP_TARGET_IP),
-                             .sin_family = AF_INET,
-                             .sin_port = htons(UDP_PORT)};
+  if (g_udp_dest.sin_addr.s_addr == 0) {
+    g_udp_dest.sin_addr.s_addr = inet_addr(UDP_TARGET_IP);
+    g_udp_dest.sin_port = htons(UDP_PORT);
+    g_udp_dest.sin_family = AF_INET;
+  }
 
   fifo_packet_t pkt;
 
-  printf("[UDP] Target: %s:%d\n", UDP_TARGET_IP, UDP_PORT);
+  printf("[UDP] Ready transmission socket (Target: %s:%d)\n",
+         inet_ntoa(g_udp_dest.sin_addr), ntohs(g_udp_dest.sin_port));
 
   while (1) {
     if (xQueueReceive(fifo_queue, &pkt, pdMS_TO_TICKS(1000)) == pdPASS &&
         streaming_enabled && wifi_connected) {
-      int sent = sendto(sock, &pkt, sizeof(pkt), 0, (struct sockaddr *)&dest,
-                        sizeof(dest));
+      int sent = sendto(sock, &pkt, sizeof(pkt), 0, (struct sockaddr *)&g_udp_dest,
+                        sizeof(g_udp_dest));
       if (sent < 0) {
         printf("[UDP ERROR] sendto() failed: %d\n", errno);
       }
@@ -449,13 +498,267 @@ static int fs_to_int(iis3dwb_fs_xl_t fs) {
 }
 
 // ===============================================
+// NVS CALIBRATION PERSISTENCE
+// ===============================================
+static void nvs_save_calibration(float x, float y, float z) {
+  nvs_handle_t h;
+  if (nvs_open(NVS_CAL_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) {
+    printf("[CAL] WARNING: Could not open NVS for write\n");
+    return;
+  }
+  // Store as int32 in micro-g for precision (float → int32 * 1000)
+  nvs_set_i32(h, "off_x", (int32_t)roundf(x * 1000.0f));
+  nvs_set_i32(h, "off_y", (int32_t)roundf(y * 1000.0f));
+  nvs_set_i32(h, "off_z", (int32_t)roundf(z * 1000.0f));
+  nvs_commit(h);
+  nvs_close(h);
+  printf("[CAL] Offsets saved to NVS\n");
+}
+
+static bool nvs_load_calibration(float *x, float *y, float *z) {
+  nvs_handle_t h;
+  if (nvs_open(NVS_CAL_NAMESPACE, NVS_READONLY, &h) != ESP_OK) {
+    return false;
+  }
+  int32_t ix = 0, iy = 0, iz = 0;
+  esp_err_t e1 = nvs_get_i32(h, "off_x", &ix);
+  esp_err_t e2 = nvs_get_i32(h, "off_y", &iy);
+  esp_err_t e3 = nvs_get_i32(h, "off_z", &iz);
+  nvs_close(h);
+  if (e1 != ESP_OK || e2 != ESP_OK || e3 != ESP_OK) {
+    return false;
+  }
+  *x = (float)ix / 1000.0f;
+  *y = (float)iy / 1000.0f;
+  *z = (float)iz / 1000.0f;
+  return true;
+}
+
+// ===============================================
+// APPLY OFFSET REGISTERS
+// ===============================================
+static void apply_offset_registers(stmdev_ctx_t *ctx, float x_mg, float y_mg,
+                                   float z_mg) {
+  // Determine weight: use 1 mg/LSB if all offsets fit in [-127,127]
+  float max_abs =
+      fmaxf(fabsf(x_mg), fmaxf(fabsf(y_mg), fabsf(z_mg)));
+  iis3dwb_usr_off_w_t weight;
+  float lsb;
+  if (max_abs <= 127.0f) {
+    weight = IIS3DWB_LSb_1mg;
+    lsb = 1.0f;
+  } else {
+    weight = IIS3DWB_LSb_16mg;
+    lsb = 16.0f;
+  }
+
+  int8_t reg_x = (int8_t)fmaxf(-127.0f, fminf(127.0f, roundf(x_mg / lsb)));
+  int8_t reg_y = (int8_t)fmaxf(-127.0f, fminf(127.0f, roundf(y_mg / lsb)));
+  int8_t reg_z = (int8_t)fmaxf(-127.0f, fminf(127.0f, roundf(z_mg / lsb)));
+
+  iis3dwb_xl_offset_weight_set(ctx, weight);
+  iis3dwb_xl_usr_offset_x_set(ctx, (uint8_t *)&reg_x);
+  iis3dwb_xl_usr_offset_y_set(ctx, (uint8_t *)&reg_y);
+  iis3dwb_xl_usr_offset_z_set(ctx, (uint8_t *)&reg_z);
+  iis3dwb_usr_offset_block_set(ctx, 1); // Enable usr_off_on_out
+
+  printf("[CAL] Offset registers set: X=%d Y=%d Z=%d (weight=%.0f mg/LSB)\n",
+         reg_x, reg_y, reg_z, lsb);
+}
+
+// ===============================================
+// SELF-TEST (AN5444 procedure)
+// ===============================================
+static self_test_result_t perform_self_test(stmdev_ctx_t *ctx) {
+  self_test_result_t result = {.passed = false};
+  int16_t raw[3];
+  float baseline[3] = {0}, stimulated[3] = {0};
+
+  // Step 1: Configure for self-test (FS = ±4g, ODR = 26.7kHz, BDU = 1)
+  iis3dwb_xl_full_scale_set(ctx, IIS3DWB_4g);
+  iis3dwb_block_data_update_set(ctx, 1);
+  iis3dwb_xl_self_test_set(ctx, IIS3DWB_XL_ST_DISABLE);
+  iis3dwb_xl_data_rate_set(ctx, IIS3DWB_XL_ODR_26k7Hz);
+
+  // Step 2: Wait for output to stabilize
+  vTaskDelay(pdMS_TO_TICKS(100));
+
+  // Step 3: Discard first samples, then average for baseline
+  for (int i = 0; i < ST_SAMPLES_DISCARD; i++) {
+    uint8_t drdy = 0;
+    do {
+      iis3dwb_xl_flag_data_ready_get(ctx, &drdy);
+    } while (!drdy);
+    iis3dwb_acceleration_raw_get(ctx, raw);
+  }
+  for (int i = 0; i < ST_SAMPLES_AVERAGE; i++) {
+    uint8_t drdy = 0;
+    do {
+      iis3dwb_xl_flag_data_ready_get(ctx, &drdy);
+    } while (!drdy);
+    iis3dwb_acceleration_raw_get(ctx, raw);
+    baseline[0] += iis3dwb_from_fs4g_to_mg(raw[0]);
+    baseline[1] += iis3dwb_from_fs4g_to_mg(raw[1]);
+    baseline[2] += iis3dwb_from_fs4g_to_mg(raw[2]);
+  }
+  for (int i = 0; i < 3; i++)
+    baseline[i] /= ST_SAMPLES_AVERAGE;
+
+  // Step 4: Enable positive self-test
+  iis3dwb_xl_self_test_set(ctx, IIS3DWB_XL_ST_POSITIVE);
+  vTaskDelay(pdMS_TO_TICKS(100));
+
+  // Step 5: Discard + average stimulated readings
+  for (int i = 0; i < ST_SAMPLES_DISCARD; i++) {
+    uint8_t drdy = 0;
+    do {
+      iis3dwb_xl_flag_data_ready_get(ctx, &drdy);
+    } while (!drdy);
+    iis3dwb_acceleration_raw_get(ctx, raw);
+  }
+  for (int i = 0; i < ST_SAMPLES_AVERAGE; i++) {
+    uint8_t drdy = 0;
+    do {
+      iis3dwb_xl_flag_data_ready_get(ctx, &drdy);
+    } while (!drdy);
+    iis3dwb_acceleration_raw_get(ctx, raw);
+    stimulated[0] += iis3dwb_from_fs4g_to_mg(raw[0]);
+    stimulated[1] += iis3dwb_from_fs4g_to_mg(raw[1]);
+    stimulated[2] += iis3dwb_from_fs4g_to_mg(raw[2]);
+  }
+  for (int i = 0; i < 3; i++)
+    stimulated[i] /= ST_SAMPLES_AVERAGE;
+
+  // Step 6: Compute deltas
+  result.delta_x_mg = fabsf(stimulated[0] - baseline[0]);
+  result.delta_y_mg = fabsf(stimulated[1] - baseline[1]);
+  result.delta_z_mg = fabsf(stimulated[2] - baseline[2]);
+
+  // Step 7: Check pass/fail
+  result.passed =
+      (result.delta_x_mg >= ST_MIN_MG && result.delta_x_mg <= ST_MAX_MG) &&
+      (result.delta_y_mg >= ST_MIN_MG && result.delta_y_mg <= ST_MAX_MG) &&
+      (result.delta_z_mg >= ST_MIN_MG && result.delta_z_mg <= ST_MAX_MG);
+
+  // Step 8: Disable self-test, power down
+  iis3dwb_xl_self_test_set(ctx, IIS3DWB_XL_ST_DISABLE);
+  iis3dwb_xl_data_rate_set(ctx, IIS3DWB_XL_ODR_OFF);
+
+  // Step 9: Restore user FS
+  iis3dwb_xl_full_scale_set(ctx, g_full_scale);
+
+  snprintf(result.detail, sizeof(result.detail),
+           "%s\n"
+           "  X: %.1f mg [%s]\n"
+           "  Y: %.1f mg [%s]\n"
+           "  Z: %.1f mg [%s]\n"
+           "  Limits: %.0f – %.0f mg\n",
+           result.passed ? "SELF-TEST: PASS" : "SELF-TEST: FAIL",
+           result.delta_x_mg,
+           (result.delta_x_mg >= ST_MIN_MG && result.delta_x_mg <= ST_MAX_MG)
+               ? "OK"
+               : "FAIL",
+           result.delta_y_mg,
+           (result.delta_y_mg >= ST_MIN_MG && result.delta_y_mg <= ST_MAX_MG)
+               ? "OK"
+               : "FAIL",
+           result.delta_z_mg,
+           (result.delta_z_mg >= ST_MIN_MG && result.delta_z_mg <= ST_MAX_MG)
+               ? "OK"
+               : "FAIL",
+           ST_MIN_MG, ST_MAX_MG);
+
+  printf("[SELF-TEST] %s\n", result.detail);
+  return result;
+}
+
+// ===============================================
+// ZERO-G OFFSET CALIBRATION
+// ===============================================
+static calibration_result_t perform_calibration(stmdev_ctx_t *ctx) {
+  calibration_result_t result = {.success = false};
+  int16_t raw[3];
+  float mean[3] = {0};
+
+  // Step 1: Configure (FS = ±4g, ODR = 26.7kHz, BDU = 1)
+  // Disable any existing user offset while measuring
+  iis3dwb_usr_offset_block_set(ctx, 0);
+  iis3dwb_xl_full_scale_set(ctx, IIS3DWB_4g);
+  iis3dwb_block_data_update_set(ctx, 1);
+  iis3dwb_xl_data_rate_set(ctx, IIS3DWB_XL_ODR_26k7Hz);
+
+  // Step 2: Wait for output to stabilize
+  vTaskDelay(pdMS_TO_TICKS(200));
+
+  // Step 3: Discard first samples
+  for (int i = 0; i < CAL_SAMPLES_DISCARD; i++) {
+    uint8_t drdy = 0;
+    do {
+      iis3dwb_xl_flag_data_ready_get(ctx, &drdy);
+    } while (!drdy);
+    iis3dwb_acceleration_raw_get(ctx, raw);
+  }
+
+  // Step 4: Average samples
+  for (int i = 0; i < CAL_SAMPLES_AVERAGE; i++) {
+    uint8_t drdy = 0;
+    do {
+      iis3dwb_xl_flag_data_ready_get(ctx, &drdy);
+    } while (!drdy);
+    iis3dwb_acceleration_raw_get(ctx, raw);
+    mean[0] += iis3dwb_from_fs4g_to_mg(raw[0]);
+    mean[1] += iis3dwb_from_fs4g_to_mg(raw[1]);
+    mean[2] += iis3dwb_from_fs4g_to_mg(raw[2]);
+  }
+  for (int i = 0; i < 3; i++)
+    mean[i] /= CAL_SAMPLES_AVERAGE;
+
+  // Step 5: Compute offsets (expected at-rest: X=0, Y=0, Z=+1000 mg)
+  result.offset_x_mg = -mean[0];
+  result.offset_y_mg = -mean[1];
+  result.offset_z_mg = -(mean[2] - 1000.0f);
+
+  // Step 6: Apply offset registers
+  apply_offset_registers(ctx, result.offset_x_mg, result.offset_y_mg,
+                         result.offset_z_mg);
+
+  // Step 7: Power down, restore user FS
+  iis3dwb_xl_data_rate_set(ctx, IIS3DWB_XL_ODR_OFF);
+  iis3dwb_xl_full_scale_set(ctx, g_full_scale);
+
+  // Step 8: Save to NVS
+  nvs_save_calibration(result.offset_x_mg, result.offset_y_mg,
+                       result.offset_z_mg);
+
+  // Update global state
+  g_calibration_active = true;
+  g_cal_offset_x_mg = result.offset_x_mg;
+  g_cal_offset_y_mg = result.offset_y_mg;
+  g_cal_offset_z_mg = result.offset_z_mg;
+
+  result.success = true;
+  snprintf(result.detail, sizeof(result.detail),
+           "CALIBRATION: OK\n"
+           "  Measured at-rest: X=%.1f Y=%.1f Z=%.1f mg\n"
+           "  Offsets applied:  X=%.1f Y=%.1f Z=%.1f mg\n"
+           "  Saved to NVS (persists across reboots)\n",
+           mean[0], mean[1], mean[2], result.offset_x_mg, result.offset_y_mg,
+           result.offset_z_mg);
+
+  printf("[CAL] %s\n", result.detail);
+  return result;
+}
+
+// ===============================================
 // TCP CONTROL SERVER
 // ===============================================
 // Commands:
-//   START    — power up sensor, begin streaming
-//   STOP     — power down sensor, return to idle
-//   SET_FS N — change full-scale range (2/4/8/16)
-//   STATUS   — report current state
+//   START     — power up sensor, begin streaming
+//   STOP      — power down sensor, return to idle
+//   SET_FS N  — change full-scale range (2/4/8/16)
+//   STATUS    — report current state
+//   SELF_TEST — run hardware self-test (must be IDLE)
+//   CALIBRATE — run zero-g offset calibration (must be IDLE, flat surface)
 //
 void remote_control_task(void *pvParameters) {
   stmdev_ctx_t *ctx = (stmdev_ctx_t *)pvParameters;
@@ -474,7 +777,8 @@ void remote_control_task(void *pvParameters) {
 
   printf("[TCP] Control server on port %d\n", TCP_CONTROL_PORT);
   printf("   → nc %s %d\n", STATIC_IP, TCP_CONTROL_PORT);
-  printf("   → Commands: START | STOP | SET_FS N | STATUS\n");
+  printf("   → Commands: START | STOP | SET_FS N | STATUS | SELF_TEST | "
+         "CALIBRATE\n");
 
   while (1) {
     // accept() blocks here — CPU can auto-sleep while waiting
@@ -509,7 +813,21 @@ void remote_control_task(void *pvParameters) {
              state_to_string(g_system_state));
 
       // ---- START ----
-      if (strcmp(cmd, "START") == 0) {
+      if (strncmp(cmd, "START", 5) == 0) {
+        int target_port = UDP_PORT;
+        if (strlen(cmd) > 5 && cmd[5] == ' ') {
+          sscanf(cmd + 6, "%d", &target_port);
+        }
+
+        struct sockaddr_in client_addr;
+        socklen_t client_addr_len = sizeof(client_addr);
+        if (getpeername(client, (struct sockaddr *)&client_addr, &client_addr_len) == 0) {
+          g_udp_dest.sin_addr = client_addr.sin_addr;
+        } else {
+          g_udp_dest.sin_addr.s_addr = inet_addr(UDP_TARGET_IP);
+        }
+        g_udp_dest.sin_port = htons(target_port);
+
         if (!wifi_connected) {
           send(client, "ERROR: WiFi not connected\n", 26, 0);
         } else if (g_system_state == STATE_STREAMING) {
@@ -519,8 +837,13 @@ void remote_control_task(void *pvParameters) {
           streaming_enabled = true;
           g_system_state = STATE_STREAMING;
           g_last_activity_us = esp_timer_get_time();
-          send(client, "OK: Streaming @26.7kHz\n", 23, 0);
-          printf("[STATE] IDLE → STREAMING\n");
+          
+          char resp_buf[64];
+          snprintf(resp_buf, sizeof(resp_buf), "OK: Streaming to %s:%d\n",
+                   inet_ntoa(g_udp_dest.sin_addr), target_port);
+          send(client, resp_buf, strlen(resp_buf), 0);
+          printf("[STATE] IDLE → STREAMING (Target: %s:%d)\n",
+                 inet_ntoa(g_udp_dest.sin_addr), target_port);
         }
       }
       // ---- STOP ----
@@ -568,19 +891,62 @@ void remote_control_task(void *pvParameters) {
       }
       // ---- STATUS ----
       else if (strcmp(cmd, "STATUS") == 0) {
-        char resp[128];
+        char resp[256];
         uint64_t now = esp_timer_get_time();
         uint64_t idle_s = (now - g_last_activity_us) / 1000000ULL;
-        snprintf(resp, sizeof(resp),
-                 "State: %s | WiFi: %s | FS: ±%dg | Idle: %llus\n",
-                 state_to_string(g_system_state),
-                 wifi_connected ? "OK" : "DOWN", fs_to_int(g_full_scale),
-                 (unsigned long long)idle_s);
+        int n = snprintf(
+            resp, sizeof(resp),
+            "State: %s | WiFi: %s | FS: ±%dg | Idle: %llus\n",
+            state_to_string(g_system_state),
+            wifi_connected ? "OK" : "DOWN", fs_to_int(g_full_scale),
+            (unsigned long long)idle_s);
+        if (g_calibration_active) {
+          n += snprintf(
+              resp + n, sizeof(resp) - n,
+              "Cal: ACTIVE (X=%.1f Y=%.1f Z=%.1f mg)\n",
+              g_cal_offset_x_mg, g_cal_offset_y_mg, g_cal_offset_z_mg);
+        } else {
+          n += snprintf(resp + n, sizeof(resp) - n, "Cal: NONE\n");
+        }
         send(client, resp, strlen(resp), 0);
+      }
+      // ---- SELF_TEST ----
+      else if (strcmp(cmd, "SELF_TEST") == 0) {
+        if (g_system_state != STATE_IDLE) {
+          send(client, "ERROR: Must be IDLE (send STOP first)\n", 39, 0);
+        } else {
+          send(client, "Running self-test...\n", 21, 0);
+          self_test_result_t st = perform_self_test(ctx);
+          send(client, st.detail, strlen(st.detail), 0);
+        }
+      }
+      // ---- CALIBRATE ----
+      else if (strcmp(cmd, "CALIBRATE") == 0) {
+        if (g_system_state != STATE_IDLE) {
+          send(client, "ERROR: Must be IDLE (send STOP first)\n", 39, 0);
+        } else {
+          // Auto-run self-test first
+          send(client, "Step 1/2: Running self-test...\n", 31, 0);
+          self_test_result_t st = perform_self_test(ctx);
+          send(client, st.detail, strlen(st.detail), 0);
+          if (!st.passed) {
+            send(client,
+                 "ERROR: Self-test FAILED — aborting calibration\n", 48, 0);
+          } else {
+            send(client,
+                 "Step 2/2: Calibrating (keep sensor still on flat "
+                 "surface)...\n",
+                 59, 0);
+            calibration_result_t cal = perform_calibration(ctx);
+            send(client, cal.detail, strlen(cal.detail), 0);
+          }
+        }
       }
       // ---- UNKNOWN ----
       else {
-        send(client, "Commands: START STOP SET_FS N STATUS\n", 37, 0);
+        send(client,
+             "Commands: START STOP SET_FS N STATUS SELF_TEST CALIBRATE\n",
+             58, 0);
       }
     }
     close(client);
@@ -627,6 +993,21 @@ void app_main(void) {
   // Configure sensor but keep powered down until START command
   iis3dwb_configure(&ctx);
   sensor_power_down(&ctx);
+
+  // Load saved calibration offsets from NVS (if any)
+  {
+    float cx, cy, cz;
+    if (nvs_load_calibration(&cx, &cy, &cz)) {
+      apply_offset_registers(&ctx, cx, cy, cz);
+      g_calibration_active = true;
+      g_cal_offset_x_mg = cx;
+      g_cal_offset_y_mg = cy;
+      g_cal_offset_z_mg = cz;
+      printf("[CAL] Loaded from NVS: X=%.1f Y=%.1f Z=%.1f mg\n", cx, cy, cz);
+    } else {
+      printf("[CAL] No saved calibration found\n");
+    }
+  }
 
   // Initialize state
   g_system_state = STATE_IDLE;
