@@ -19,7 +19,6 @@ import csv
 from scipy import signal
 from scipy.integrate import cumulative_trapezoid
 import sys
-import itertools
 import ctypes
 
 # ===============================================
@@ -49,13 +48,13 @@ except Exception as e:
 FS_RANGES = {"2": 0.000061, "4": 0.000122, "8": 0.000244, "16": 0.000488}
 CURRENT_FS = "4"
 
-MAX_POINTS  = 200000
+MAX_POINTS  = 300000
 DT          = 1.0 / 26666.666
 VIEW_WINDOW = 1.5
 PLOT_POINT_BUDGET = 1200
 
 DEFAULT_AXIS = "X"
-DEFAULT_FFT_SIZE = 4096
+DEFAULT_FFT_SIZE = 8192
 DEFAULT_WINDOW = "hann"
 FFT_UPDATE_RATE = 0.1
 
@@ -78,16 +77,19 @@ SPECTRAL_BANDS = [
 running = False
 conn_monitor_running = False
 last_ping_ms = None
-data_queue = queue.Queue(maxsize=256)
+data_queue = queue.Queue(maxsize=1024)
 
 t_data = deque(maxlen=MAX_POINTS)
 x_data = deque(maxlen=MAX_POINTS)
 y_data = deque(maxlen=MAX_POINTS)
 z_data = deque(maxlen=MAX_POINTS)
+lost_samples_deque = deque(maxlen=MAX_POINTS)
 
 global_time = 0.0
+total_samples_received = 0
+lost_packets_counter = 0
 
-PACK_FORMAT = "<L1536hHQ"
+PACK_FORMAT = "<L1024hHQB"
 PACK_SIZE   = struct.calcsize(PACK_FORMAT)
 unpack_fn   = struct.Struct(PACK_FORMAT).unpack
 
@@ -105,6 +107,7 @@ analysis_lock = threading.Lock()
 fft_freqs = np.array([])
 fft_magnitude = np.array([])
 fft_peaks = []
+fft_is_invalid = False
 signal_metrics = {"rms": 0.0, "crest": 0.0, "kurtosis": 0.0, "rms_velocity": 0.0}
 band_velocities = [0.0] * len(SPECTRAL_BANDS)
 
@@ -117,6 +120,10 @@ fft_settings = {
     "auto_peaks": True,
     "num_peaks": 10,
     "peak_threshold": 0.1,
+    "zoom_fft": False,
+    "fft_avg": True,
+    "fft_avg_alpha": 0.8,
+    "overlap": "75%",
 }
 
 last_t_plot = []
@@ -224,6 +231,29 @@ def update_freq_resolution():
     except Exception:
         pass
 
+def clear_data_buffers():
+    with data_lock:
+        t_data.clear()
+        x_data.clear()
+        y_data.clear()
+        z_data.clear()
+        lost_samples_deque.clear()
+        global global_time, total_samples_received, lost_packets_counter
+        global_time = 0.0
+        total_samples_received = 0
+        lost_packets_counter = 0
+
+def axis_changed(sender, value):
+    with analysis_lock:
+        fft_settings["axis"] = value
+    if running:
+        resp = send_command(f"SET_AXIS {value}")
+        if resp:
+            update_status(f"Axis set to {value}")
+        else:
+            update_status("✗ Failed to set axis: No response", (255, 100, 100))
+    clear_data_buffers()
+
 # ===============================================
 # STREAM CONTROL
 # ===============================================
@@ -252,12 +282,15 @@ def fs_changed(sender, value):
 
 def start_streaming():
     global running
+    clear_data_buffers()
     resp = send_command(f"START {UDP_PORT}")
     running = True
+    selected_axis = dpg.get_value("cfg_axis")
+    send_command(f"SET_AXIS {selected_axis}")
     if "OK" in resp:
-        update_status(f"Streaming on port {UDP_PORT}...", (100, 255, 100))
+        update_status(f"Streaming on port {UDP_PORT} ({selected_axis} axis)...", (100, 255, 100))
     else:
-        update_status(f"Streaming (UDP port {UDP_PORT})", (255, 200, 100))
+        update_status(f"Streaming (UDP port {UDP_PORT}, {selected_axis} axis)", (255, 200, 100))
 
 def stop_streaming():
     global running
@@ -346,16 +379,34 @@ def connection_monitor_thread():
 # ===============================================
 
 def udp_thread():
-    global last_udp_time
+    global last_udp_time, lost_packets_counter
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    # Enlarge OS receive buffer to 512KB for burst tolerance
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 524288)
+        actual = sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+        print(f"[UDP] SO_RCVBUF set to {actual} bytes")
+    except Exception as e:
+        print(f"[UDP] WARNING: Could not enlarge recv buffer: {e}")
     sock.bind(("", UDP_PORT))
     sock.settimeout(1.0)
     print("[UDP] Listening on port", UDP_PORT)
 
+    expected_seq = None
+    reorder_buffer = {}
+    MAX_REORDER_BUF = 16
+
+    last_seqs = deque(maxlen=5)
+    seq_check_bypassed = False
+
     while True:
         if not running:
             time.sleep(0.05)
+            expected_seq = None
+            reorder_buffer.clear()
+            last_seqs.clear()
+            seq_check_bypassed = False
             continue
         try:
             data, addr = sock.recvfrom(PACK_SIZE)
@@ -365,53 +416,179 @@ def udp_thread():
                 continue
             last_udp_time = time.time()
             seq, *rest = unpack_fn(data)
-            raw = rest[:-2]
-            fs_raw = rest[-2] # Scale indicator directly from microcontroller
-            try:
-                data_queue.put_nowait((raw, fs_raw))
-            except queue.Full:
+            raw = rest[:-3]
+            fs_raw = rest[-3] # Scale indicator directly from microcontroller
+            axis_raw = rest[-1] # Axis indicator directly from microcontroller
+
+            last_seqs.append(seq)
+            if not seq_check_bypassed and len(last_seqs) == 5:
+                if len(set(last_seqs)) == 1:
+                    seq_check_bypassed = True
+                    print(f"[UDP] Constant sequence number ({seq}) detected. Bypassing sequence validation.")
+
+            if seq_check_bypassed:
+                try:
+                    data_queue.put_nowait((raw, fs_raw, seq, axis_raw))
+                except queue.Full:
+                    pass
                 continue
+
+            if expected_seq is None:
+                expected_seq = seq
+                print(f"[UDP] Initialized expected_seq to {expected_seq}")
+
+            diff = (seq - expected_seq) & 0xFFFFFFFF
+
+            # Reset sequence tracking on huge jump (device reboot or long disconnection)
+            if diff > 5000 and ((expected_seq - seq) & 0xFFFFFFFF) > 5000:
+                print(f"[UDP] Large sequence gap detected (expected {expected_seq}, got {seq}). Resetting sequence tracking.")
+                reorder_buffer.clear()
+                expected_seq = seq
+                diff = 0
+
+            if diff == 0:
+                try:
+                    data_queue.put_nowait((raw, fs_raw, seq, axis_raw))
+                except queue.Full:
+                    pass
+                expected_seq = (expected_seq + 1) & 0xFFFFFFFF
+
+                # Flush contiguous buffered packets
+                while expected_seq in reorder_buffer:
+                    r, fs, s, ax = reorder_buffer.pop(expected_seq)
+                    try:
+                        data_queue.put_nowait((r, fs, s, ax))
+                    except queue.Full:
+                        pass
+                    expected_seq = (expected_seq + 1) & 0xFFFFFFFF
+
+            elif diff < 0x80000000:
+                if diff < 1000:
+                    reorder_buffer[seq] = (raw, fs_raw, seq, axis_raw)
+                    if len(reorder_buffer) >= MAX_REORDER_BUF:
+                        next_avail_seq = min(reorder_buffer.keys(), key=lambda k: (k - expected_seq) & 0xFFFFFFFF)
+                        gap = (next_avail_seq - expected_seq) & 0xFFFFFFFF
+                        lost_packets_counter += gap
+                        print(f"[UDP] Reorder buffer full. Flushing gap of {gap} lost packets (from {expected_seq} to {next_avail_seq - 1})")
+                        
+                        curr = expected_seq
+                        while curr != next_avail_seq:
+                            try:
+                                data_queue.put_nowait((None, None, curr, None))
+                            except queue.Full:
+                                pass
+                            curr = (curr + 1) & 0xFFFFFFFF
+
+                        expected_seq = next_avail_seq
+                        while expected_seq in reorder_buffer:
+                            r, fs, s, ax = reorder_buffer.pop(expected_seq)
+                            try:
+                                data_queue.put_nowait((r, fs, s, ax))
+                            except queue.Full:
+                                pass
+                            expected_seq = (expected_seq + 1) & 0xFFFFFFFF
+            else:
+                # Past/duplicate packet
+                pass
+
         except (socket.timeout, queue.Full):
             continue
         except Exception as e:
             print("[UDP ERR]", e)
 
 def processing_thread():
-    global global_time, CURRENT_FS
-    B = 512
+    global global_time, CURRENT_FS, total_samples_received
+    B = 1024
+    BATCH_DRAIN_MAX = 64
     print("[PROC] Ready")
 
+    with data_lock:
+        lost_samples_deque.clear()
+        lost_samples_deque.extend([False] * len(t_data))
+
     while True:
+        # Batch-drain: pull up to BATCH_DRAIN_MAX items at once to reduce lock overhead
+        items = []
         try:
-            raw, fs_raw = data_queue.get(timeout=1.0)
+            item = data_queue.get(timeout=1.0)
+            items.append(item)
         except queue.Empty:
             continue
 
-        # Dynamic scaling matching microcontroller state
-        fs_val = str(fs_raw)
-        if fs_val in FS_RANGES:
-            sensitivity = FS_RANGES[fs_val]
-            if CURRENT_FS != fs_val:
-                CURRENT_FS = fs_val
-                try:
-                    dpg.set_value("fs_combo", fs_val)
-                    update_sensitivity_display()
-                except Exception:
-                    pass
-        else:
-            sensitivity = FS_RANGES.get(CURRENT_FS, 0.000122)
+        # Drain remaining items without blocking
+        for _ in range(BATCH_DRAIN_MAX - 1):
+            try:
+                items.append(data_queue.get_nowait())
+            except queue.Empty:
+                break
 
-        with data_lock:
-            offset = 0
-            for axis_deque in (x_data, y_data, z_data):
-                chunk = raw[offset:offset + B]
-                for v in chunk:
-                    axis_deque.append(v * sensitivity)
-                offset += B
+        # Get current GUI axis once for the entire batch
+        with analysis_lock:
+            current_gui_axis = fft_settings["axis"]
+
+        # Pre-allocate batch accumulators
+        batch_times = []
+        batch_data = []
+        batch_lost = []
+        batch_sample_count = 0
+        batch_time_base = global_time
+
+        for item in items:
+            raw, fs_raw, seq, axis_raw = item
+
+            if raw is None:
+                # Lost packet placeholder: append zeros
+                for i in range(B):
+                    batch_times.append(batch_time_base + batch_sample_count * DT + i * DT)
+                batch_data.extend([0.0] * B)
+                batch_lost.extend([True] * B)
+                batch_sample_count += B
+                continue
+
+            # Parse axis character from the incoming packet
+            packet_axis_char = chr(axis_raw) if axis_raw in (ord('X'), ord('Y'), ord('Z')) else 'X'
+
+            # Discard the packet if its axis doesn't match the current GUI axis
+            # (This handles late/buffered packets during axis transitions)
+            if packet_axis_char != current_gui_axis:
+                continue
+
+            # Dynamic scaling matching microcontroller state
+            fs_val = str(fs_raw)
+            if fs_val in FS_RANGES:
+                sensitivity = FS_RANGES[fs_val]
+                if CURRENT_FS != fs_val:
+                    CURRENT_FS = fs_val
+                    try:
+                        dpg.set_value("fs_combo", fs_val)
+                        update_sensitivity_display()
+                    except Exception:
+                        pass
+            else:
+                sensitivity = FS_RANGES.get(CURRENT_FS, 0.000122)
+
+            # Vectorized numpy scaling instead of Python generator
+            arr = np.array(raw, dtype=np.float64) * sensitivity
 
             for i in range(B):
-                t_data.append(global_time + i * DT)
-            global_time += B * DT
+                batch_times.append(batch_time_base + batch_sample_count * DT + i * DT)
+            batch_data.extend(arr.tolist())
+            batch_lost.extend([False] * B)
+            batch_sample_count += B
+
+        # Commit the entire batch to shared buffers under a single lock acquisition
+        if batch_sample_count > 0:
+            with data_lock:
+                if current_gui_axis == "X":
+                    x_data.extend(batch_data)
+                elif current_gui_axis == "Y":
+                    y_data.extend(batch_data)
+                elif current_gui_axis == "Z":
+                    z_data.extend(batch_data)
+                t_data.extend(batch_times)
+                lost_samples_deque.extend(batch_lost)
+                global_time = batch_time_base + batch_sample_count * DT
+                total_samples_received += batch_sample_count
 
 # ===============================================
 # ANALYSIS
@@ -426,13 +603,40 @@ def get_window_func(name, N):
     return np.hanning(N)
 
 def find_peaks_in_spectrum(freqs, mags, num_peaks=5, threshold=0.1):
+    """Find peaks with quadratic interpolation. Operates on the passed
+    subarray directly — callers should pre-mask to the band of interest
+    so that the distance constraint is relative to the visible region."""
     if len(mags) < 3: return []
-    peak_indices, _ = signal.find_peaks(mags, height=np.max(mags) * threshold, distance=max(1, len(mags) // 100))
+    max_val = np.max(mags)
+    if max_val <= 0 or not np.isfinite(max_val): return []
+    peak_indices, _ = signal.find_peaks(mags, height=max_val * threshold, distance=max(1, len(mags) // 200))
     if len(peak_indices) == 0: return []
     peak_mags = mags[peak_indices]
     sorted_indices = np.argsort(peak_mags)[::-1]
     top_indices = sorted_indices[:min(num_peaks, len(sorted_indices))]
-    peaks = [(freqs[peak_indices[i]], mags[peak_indices[i]]) for i in top_indices]
+    
+    peaks = []
+    for idx in top_indices:
+        k = peak_indices[idx]
+        if 0 < k < len(mags) - 1:
+            y_k = mags[k]
+            y_left = mags[k-1]
+            y_right = mags[k+1]
+            denom = 2 * y_k - y_left - y_right
+            if denom != 0:
+                delta = 0.5 * (y_right - y_left) / denom
+                delta = max(-0.5, min(0.5, delta))
+                df = freqs[k] - freqs[k-1] if k > 0 else (freqs[1] - freqs[0] if len(freqs) > 1 else 1.0)
+                freq_interp = freqs[k] + delta * df
+                mag_interp = y_k - 0.25 * (y_left - y_right) * delta
+            else:
+                freq_interp = freqs[k]
+                mag_interp = y_k
+        else:
+            freq_interp = freqs[k]
+            mag_interp = mags[k]
+        peaks.append((freq_interp, mag_interp))
+        
     return sorted(peaks, key=lambda x: x[0])
 
 def compute_signal_metrics(data):
@@ -446,41 +650,92 @@ def compute_signal_metrics(data):
     kurt = np.mean(((arr - mean) / std) ** 4) - 3.0 if std > 0 else 0.0
     return {"rms": float(rms), "crest": float(crest), "kurtosis": float(kurt)}
 
-def compute_velocity_rms_in_band(block, low, high):
-    fs = 1.0 / DT
+def compute_velocity_block(accel_block, fs):
+    accel_detrend = accel_block - np.mean(accel_block)
+    sos_acc_hp = signal.butter(2, 1.0, btype='high', fs=fs, output='sos')
+    accel_hp = signal.sosfiltfilt(sos_acc_hp, accel_detrend)
+    v = cumulative_trapezoid(accel_hp, dx=1.0/fs, initial=0)
+    sos_v_hp = signal.butter(2, 1.0, btype='high', fs=fs, output='sos')
+    v_hp = signal.sosfiltfilt(sos_v_hp, v)
+    return v_hp * 9806.65
+
+def compute_rms_in_band(velocity_block, fs, low, high):
     nyquist = fs / 2.0
-    # Safe clamping of critical frequencies to avoid digital filter design failure
     high = min(float(high), nyquist - 1.0)
     low = max(float(low), 0.1)
-    
     if low >= high:
         return 0.0
-        
     if low <= 0.1:
         sos = signal.butter(4, high, btype='low', fs=fs, output='sos')
     else:
         sos = signal.butter(4, [low, high], btype='band', fs=fs, output='sos')
-    a_filt = signal.sosfiltfilt(sos, block)
-    v = cumulative_trapezoid(a_filt, dx=DT, initial=0)
-    sos_hp = signal.butter(2, 1.0, btype='high', fs=fs, output='sos')
-    v_hp = signal.sosfiltfilt(sos_hp, v)
-    rms_v_g = np.sqrt(np.mean(v_hp ** 2))
-    return rms_v_g * 9.80665 * 1000
+    v_filt = signal.sosfiltfilt(sos, velocity_block)
+    return float(np.sqrt(np.mean(v_filt ** 2)))
+
+def compute_zoom_fft(block, fs, fc, BW, nfft, window_name):
+    if BW <= 0:
+        D = 1
+    else:
+        D = int(min(fs / (2.0 * BW), 16))
+    if D < 1:
+        D = 1
+        
+    N_zoom = D * nfft
+    
+    # Detrend the original signal block before mixing to remove DC offset without erasing fc
+    block_detrended = block - np.mean(block)
+    
+    if len(block_detrended) < N_zoom:
+        block_detrended = np.pad(block_detrended, (N_zoom - len(block_detrended), 0), mode='edge')
+    elif len(block_detrended) > N_zoom:
+        block_detrended = block_detrended[-N_zoom:]
+        
+    t = np.arange(N_zoom) * (1.0 / fs)
+    mixed = block_detrended * np.exp(-1j * 2 * np.pi * fc * t)
+    
+    if D > 1:
+        try:
+            dec_real = signal.decimate(mixed.real, D, zero_phase=True)
+            dec_imag = signal.decimate(mixed.imag, D, zero_phase=True)
+        except Exception:
+            dec_real = signal.decimate(mixed.real, D)
+            dec_imag = signal.decimate(mixed.imag, D)
+        decimated = dec_real + 1j * dec_imag
+    else:
+        decimated = mixed
+        
+    if len(decimated) < nfft:
+        decimated = np.pad(decimated, (0, nfft - len(decimated)))
+    else:
+        decimated = decimated[-nfft:]
+        
+    win = get_window_func(window_name, nfft)
+    # Do not subtract np.mean(decimated) since that erases components at center frequency fc
+    windowed = decimated * win
+    spec = np.fft.fft(windowed)
+    
+    freqs = fc + np.fft.fftfreq(nfft, 1.0 / (fs / D))
+    spec_shifted = np.fft.fftshift(spec)
+    freqs_shifted = np.fft.fftshift(freqs)
+    
+    win_sum = np.sum(win)
+    mags = np.abs(spec_shifted) * (2.0 / win_sum) if win_sum > 0 else np.abs(spec_shifted) / nfft
+    return freqs_shifted, mags
 
 def analysis_thread():
-    global fft_freqs, fft_magnitude, fft_peaks, signal_metrics, band_velocities
-    last_time = 0
+    global fft_freqs, fft_magnitude, fft_peaks, signal_metrics, band_velocities, fft_is_invalid
+    
+    last_fft_sample_index = 0
+    avg_mags = None
+    last_avg_config = None
     
     while True:
         if not running:
             time.sleep(0.1)
+            avg_mags = None
+            last_avg_config = None
             continue
-        now = time.time()
-        if now - last_time < FFT_UPDATE_RATE:
-            time.sleep(FFT_UPDATE_RATE / 2)
-            continue
-        last_time = now
-
+            
         with analysis_lock:
             axis = fft_settings["axis"]
             nfft = int(fft_settings["nfft"])
@@ -490,56 +745,170 @@ def analysis_thread():
             peak_threshold = fft_settings["peak_threshold"]
             fmin = fft_settings["min_freq"]
             fmax = fft_settings["max_freq"]
+            zoom_fft = fft_settings.get("zoom_fft", False)
+            fft_avg = fft_settings.get("fft_avg", True)
+            alpha = fft_settings.get("fft_avg_alpha", 0.8)
+            overlap_str = fft_settings.get("overlap", "75%")
+
+        try:
+            overlap_pct = float(overlap_str.replace("%", "")) / 100.0
+        except Exception:
+            overlap_pct = 0.75
+            
+        hop_size = max(1, int(nfft * (1.0 - overlap_pct)))
+        
+        with data_lock:
+            current_samples = total_samples_received
+            
+        if current_samples - last_fft_sample_index < hop_size:
+            time.sleep(0.01)
+            continue
+            
+        if current_samples - last_fft_sample_index > nfft:
+            last_fft_sample_index = current_samples - nfft
+            
+        last_fft_sample_index += hop_size
 
         data_src = x_data if axis == "X" else (y_data if axis == "Y" else z_data)
         
-        n_metrics = 16384  # Fixed size for stable time-domain metrics & filtering
+        fs = 1.0 / DT
+        fc = (fmin + fmax) / 2.0
+        BW = fmax - fmin
+        
+        if zoom_fft and BW > 0:
+            D = int(min(fs / (2.0 * BW), 16))
+            D = max(1, D)
+            n_zoom = D * nfft
+        else:
+            D = 1
+            n_zoom = nfft
+            
+        n_metrics = 16384
+        
         with data_lock:
             data_len = len(data_src)
             if data_len < 16:
                 time.sleep(0.05)
                 continue
-            # Thread-safe and fast copy of the last nfft elements using islice
-            block = np.fromiter(itertools.islice(data_src, max(0, data_len - nfft), data_len), dtype=np.float64, count=min(data_len, nfft))
-            # Thread-safe copy of a fixed window size for time-domain metrics
-            block_metrics = np.fromiter(itertools.islice(data_src, max(0, data_len - n_metrics), data_len), dtype=np.float64, count=min(data_len, n_metrics))
-        
-        if len(block) < nfft:
-            block = np.pad(block, (0, nfft - len(block)))
             
+            # Fast list conversion + numpy slicing (much faster than itertools.islice offset on deques)
+            data_snapshot = list(data_src)
+            lost_snapshot = list(lost_samples_deque)
+
+        block = np.array(data_snapshot[max(0, data_len - n_zoom):], dtype=np.float64)
+        block_metrics = np.array(data_snapshot[max(0, data_len - n_metrics):], dtype=np.float64)
+
+        fft_window_start = max(0, data_len - max(len(block), n_metrics))
+        lost_slice = lost_snapshot[fft_window_start:]
+        has_lost_fft = any(lost_slice[-len(block):]) if lost_slice else False
+        has_lost_metrics = any(lost_slice[-len(block_metrics):]) if lost_slice else False
+
+        # Check data sufficiency for zoom FFT
+        zoom_data_sufficient = len(block) >= n_zoom
+        if zoom_fft and not zoom_data_sufficient:
+            # Not enough data for zoom FFT — skip FFT, show status, but still compute metrics
+            pct = int(100.0 * len(block) / n_zoom) if n_zoom > 0 else 0
+            update_status(f"Zoom FFT: Collecting data... {pct}% ({len(block)}/{n_zoom} samples)", (255, 200, 100))
+
+        if len(block) < n_zoom:
+            block = np.pad(block, (0, n_zoom - len(block)))
         if len(block_metrics) < n_metrics:
             block_metrics = np.pad(block_metrics, (0, n_metrics - len(block_metrics)))
 
-        metrics = compute_signal_metrics(block_metrics)
-        metrics["rms_velocity"] = compute_velocity_rms_in_band(block_metrics, 10.0, 1000.0)
+        if not has_lost_metrics:
+            metrics = compute_signal_metrics(block_metrics)
+            try:
+                velocity_block = compute_velocity_block(block_metrics, fs)
+                metrics["rms_velocity"] = compute_rms_in_band(velocity_block, fs, 10.0, 1000.0)
+            except Exception:
+                metrics["rms_velocity"] = 0.0
+            
+            band_vel = []
+            for low, high, _ in SPECTRAL_BANDS:
+                try:
+                    band_vel.append(compute_rms_in_band(velocity_block, fs, low, high))
+                except Exception:
+                    band_vel.append(0.0)
+        else:
+            metrics = {"rms": 0.0, "crest": 0.0, "kurtosis": 0.0, "rms_velocity": 0.0}
+            band_vel = [0.0] * len(SPECTRAL_BANDS)
 
-        band_vel = []
-        for low, high, _ in SPECTRAL_BANDS:
-            band_vel.append(compute_velocity_rms_in_band(block_metrics, low, high))
-        band_velocities = band_vel
+        if not has_lost_fft and (not zoom_fft or zoom_data_sufficient):
+            fft_is_invalid = False
+            if zoom_fft and BW > 0:
+                freqs_full, mags_full = compute_zoom_fft(block, fs, fc, BW, nfft, window_name)
+                # For zoom FFT: extract only the in-band portion for display and averaging
+                # This prevents zeros outside the band from diluting the EMA average
+                band_mask = (freqs_full >= fmin) & (freqs_full <= fmax)
+                freqs = freqs_full[band_mask]
+                mags_display_raw = mags_full[band_mask]
+            else:
+                detrended = block - np.mean(block)
+                win = get_window_func(window_name, nfft)
+                windowed = detrended * win
+                spec = np.fft.rfft(windowed)
+                freqs = np.fft.rfftfreq(nfft, DT)
+                win_sum = np.sum(win)
+                mags = np.abs(spec) * (2.0 / win_sum) if win_sum > 0 else np.abs(spec) / nfft
+                # For standard FFT: zero out-of-band magnitudes for display
+                mask = (freqs >= fmin) & (freqs <= fmax)
+                mags_display_raw = mags.copy()
+                mags_display_raw[~mask] = 0
 
-        # Detrend block to remove DC bias before windowing & FFT
-        detrended = block - np.mean(block)
-        win = get_window_func(window_name, nfft)
-        windowed = detrended * win
-        spec = np.fft.rfft(windowed)
-        freqs = np.fft.rfftfreq(nfft, DT)
-        
-        # Apply coherent gain compensation for the window function (and factor of 2 for one-sided rfft)
-        win_sum = np.sum(win)
-        mags = np.abs(spec) * (2.0 / win_sum) if win_sum > 0 else np.abs(spec) / nfft
+            # Guard against NaN/Inf from computation
+            if not np.all(np.isfinite(mags_display_raw)):
+                mags_display_raw = np.nan_to_num(mags_display_raw, nan=0.0, posinf=0.0, neginf=0.0)
 
-        mask = (freqs >= fmin) & (freqs <= fmax)
-        mags_display = mags.copy()
-        mags_display[~mask] = 0
+            avg_config = (axis, nfft, window_name, fmin, fmax, zoom_fft)
+            if last_avg_config != avg_config or not fft_avg:
+                avg_mags = None
+                last_avg_config = avg_config
 
-        peaks = find_peaks_in_spectrum(freqs, mags_display, num_peaks, peak_threshold) if auto_peaks else []
+            if fft_avg:
+                if avg_mags is None or len(avg_mags) != len(mags_display_raw):
+                    avg_mags = mags_display_raw.copy()
+                else:
+                    avg_mags = alpha * avg_mags + (1.0 - alpha) * mags_display_raw
+                mags_display = avg_mags
+            else:
+                mags_display = mags_display_raw
+
+            # Peak detection: run on the in-band subarray (for zoom FFT, freqs/mags_display
+            # are already band-limited; for standard FFT, extract the band first)
+            if auto_peaks:
+                if zoom_fft:
+                    # freqs and mags_display are already the in-band subarray
+                    peaks = find_peaks_in_spectrum(freqs, mags_display, num_peaks, peak_threshold)
+                else:
+                    # Extract in-band portion for peak detection (correct distance constraint)
+                    pk_mask = (freqs >= fmin) & (freqs <= fmax)
+                    pk_freqs = freqs[pk_mask]
+                    pk_mags = mags_display[pk_mask]
+                    peaks = find_peaks_in_spectrum(pk_freqs, pk_mags, num_peaks, peak_threshold)
+            else:
+                peaks = []
+        elif has_lost_fft:
+            fft_is_invalid = True
+            if zoom_fft and BW > 0:
+                D_mock = int(min(fs / (2.0 * BW), 16))
+                D_mock = max(1, D_mock)
+                freqs_full = fc + np.fft.fftshift(np.fft.fftfreq(nfft, 1.0 / (fs / D_mock)))
+                band_mask = (freqs_full >= fmin) & (freqs_full <= fmax)
+                freqs = freqs_full[band_mask]
+            else:
+                freqs = np.fft.rfftfreq(nfft, DT)
+            mags_display = np.zeros_like(freqs)
+            peaks = []
+        else:
+            # zoom_fft enabled but not enough data yet — keep previous display
+            continue
 
         with analysis_lock:
             fft_freqs = freqs
             fft_magnitude = mags_display
             fft_peaks = peaks
             signal_metrics = metrics
+            band_velocities = band_vel
 
 # ===============================================
 # UTIL
@@ -600,7 +969,7 @@ def axis_to_pixel(val, amin, amax, log):
 # GUI SETUP
 # ===============================================
 dpg.create_context()
-dpg.create_viewport(title="Wireless Vibration Monitor", width=1600, height=920, resizable=True)
+dpg.create_viewport(title="Wireless Vibration Monitor v0.4", width=1600, height=920, resizable=True)
 
 font_regular_path = resource_path(os.path.join("fonts", "JetBrainsMono-Regular.ttf"))
 font_bold_path = resource_path(os.path.join("fonts", "JetBrainsMono-Bold.ttf"))
@@ -663,6 +1032,66 @@ with dpg.theme(tag="red_plus_theme"):
 
 dpg.bind_theme("sci")
 
+def apply_fft_config():
+    with analysis_lock:
+        fft_settings["axis"] = dpg.get_value("cfg_axis")
+        nfft_val = dpg.get_value("cfg_nfft")
+        fft_settings["nfft"] = int(nfft_val[0]) if isinstance(nfft_val, (list, tuple)) else int(nfft_val)
+        fft_settings["window"] = dpg.get_value("cfg_window")
+        fft_settings["auto_peaks"] = dpg.get_value("cfg_auto_peaks")
+        fft_settings["num_peaks"] = max(1, int(dpg.get_value("cfg_num_peaks")))
+        fft_settings["peak_threshold"] = dpg.get_value("cfg_peak_thresh")
+        
+        minf = float(dpg.get_value("freq_min_slider"))
+        maxf = float(dpg.get_value("freq_max_slider"))
+        if minf > maxf:
+            minf, maxf = maxf, minf
+            dpg.set_value("freq_min_slider", minf)
+            dpg.set_value("freq_max_slider", maxf)
+            if dpg.does_item_exist("freq_min_input"):
+                dpg.set_value("freq_min_input", int(minf))
+            if dpg.does_item_exist("freq_max_input"):
+                dpg.set_value("freq_max_input", int(maxf))
+        fft_settings["min_freq"] = minf
+        fft_settings["max_freq"] = maxf
+        
+        fft_settings["zoom_fft"] = dpg.get_value("cfg_zoom_fft")
+        fft_settings["fft_avg"] = dpg.get_value("cfg_fft_avg")
+        fft_settings["fft_avg_alpha"] = dpg.get_value("cfg_fft_avg_alpha")
+        fft_settings["overlap"] = dpg.get_value("cfg_fft_overlap")
+
+def freq_min_slider_changed(sender, value):
+    try:
+        dpg.set_value("freq_min_input", value)
+    except Exception:
+        pass
+    apply_fft_config()
+
+def freq_min_input_changed(sender, value):
+    try:
+        val = max(1, min(13333, value))
+        dpg.set_value("freq_min_slider", val)
+        dpg.set_value("freq_min_input", val)
+    except Exception:
+        pass
+    apply_fft_config()
+
+def freq_max_slider_changed(sender, value):
+    try:
+        dpg.set_value("freq_max_input", value)
+    except Exception:
+        pass
+    apply_fft_config()
+
+def freq_max_input_changed(sender, value):
+    try:
+        val = max(0, min(13333, value))
+        dpg.set_value("freq_max_slider", val)
+        dpg.set_value("freq_max_input", val)
+    except Exception:
+        pass
+    apply_fft_config()
+
 def time_autoscale_changed(sender, value):
     try:
         # Disable/enable limits input boxes dynamically based on Time Autoscale
@@ -681,14 +1110,18 @@ with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
                 dpg.add_spacer(width=10)
                 dpg.add_input_int(label="Port", default_value=TCP_PORT, width=120, tag="port_input")
             with dpg.group(horizontal=True):
-                dpg.add_button(label="TEST CONNECTION", width=130, callback=test_connection)
+                dpg.add_button(label="TEST CONNECTION", width=110, callback=test_connection)
                 dpg.add_button(label="START", callback=start_streaming)
                 dpg.add_button(label="STOP", callback=stop_streaming)
-                dpg.add_spacer(width=5)
+            with dpg.group(horizontal=True):
                 dpg.add_text("PING:", color=(255,255,255))
                 dpg.bind_item_font(dpg.last_item(), font_bold)
                 dpg.add_text(default_value="--", color=(162,222,255), tag="conn_ping_txt")
                 dpg.add_text("ms", color=(162,222,255))
+                dpg.add_spacer(width=5)
+                dpg.add_text("LOST PKTS:", color=(255,255,255))
+                dpg.bind_item_font(dpg.last_item(), font_bold)
+                dpg.add_text(default_value="0", color=(255,100,100), tag="lost_packets_txt")
             
             with dpg.group(horizontal=True):
                 dpg.add_button(label="SELF TEST", width=130, callback=run_self_test)
@@ -700,7 +1133,7 @@ with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
             dpg.add_text("SIGNAL PARAMETERS", color=(100,200,255))
             dpg.bind_item_font(dpg.last_item(), font_bold)
             with dpg.group(horizontal=True):
-                dpg.add_combo(["X","Y","Z"], default_value=DEFAULT_AXIS, label="Axis", width=50, tag="cfg_axis")
+                dpg.add_combo(["X","Y","Z"], default_value=DEFAULT_AXIS, label="Axis", width=50, callback=axis_changed, tag="cfg_axis")
                 dpg.add_spacer(width=10)
                 dpg.add_combo(["2","4","8","16"], default_value=CURRENT_FS, label="Scale",
                             width=50, callback=fs_changed, tag="fs_combo")
@@ -719,6 +1152,9 @@ with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
             with dpg.group(horizontal=True):
                 dpg.add_text("FFT X-Scale:", color=(180,180,180))
                 dpg.add_radio_button(["Log", "Linear"], default_value="Log", horizontal=True, tag="fft_xscale_radio")
+
+            with dpg.group(horizontal=True):
+                dpg.add_checkbox(label="FFT Fixed Axes", default_value=True, tag="cfg_fft_fixed_axes")
 
             dpg.add_spacer(height=5)
             with dpg.group(horizontal=True):
@@ -747,11 +1183,27 @@ with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
                             label="Size", width=70, tag="cfg_nfft", callback=lambda s,a: update_freq_resolution())
                 dpg.add_text(default_value=f"fr={1.0/(DEFAULT_FFT_SIZE*DT):.2f} Hz", color=(162,222,255), tag="cfg_nfft_txt")
             
+            with dpg.group(horizontal=True):
+                dpg.add_checkbox(label="Zoom FFT", default_value=False, tag="cfg_zoom_fft")
+                dpg.add_spacer(width=10)
+                dpg.add_combo(["0%","50%","75%","90%"], default_value="75%", 
+                            label="Overlap", width=70, tag="cfg_fft_overlap")
+            
+            with dpg.group(horizontal=True):
+                dpg.add_checkbox(label="FFT Avg", default_value=True, tag="cfg_fft_avg")
+                dpg.add_spacer(width=5)
+                dpg.add_slider_float(label="Alpha", min_value=0.0, max_value=0.95, default_value=0.8, tag="cfg_fft_avg_alpha", width=120)
+
             dpg.add_spacer(height=5)
             with dpg.group(horizontal=True):
-                dpg.add_text("Band(Hz):", color=(180,180,180))
-                dpg.add_slider_int(label="Min", default_value=1, min_value=1, max_value=13333, width=100, tag="freq_min_slider")
-                dpg.add_slider_int(label="Max", default_value=13333, min_value=0, max_value=13333, width=100, tag="freq_max_slider")
+                dpg.add_text("Band Min (Hz):")
+                dpg.add_slider_int(default_value=1, min_value=1, max_value=13333, width=150, callback=freq_min_slider_changed, tag="freq_min_slider")
+                dpg.add_input_int(default_value=1, width=80, callback=freq_min_input_changed, step=0, step_fast=0, tag="freq_min_input")
+            
+            with dpg.group(horizontal=True):
+                dpg.add_text("Band Max (Hz):")
+                dpg.add_slider_int(default_value=13333, min_value=0, max_value=13333, width=150, callback=freq_max_slider_changed, tag="freq_max_slider")
+                dpg.add_input_int(default_value=13333, width=80, callback=freq_max_input_changed, step=0, step_fast=0, tag="freq_max_input")
             
             dpg.add_spacer(height=2)
             dpg.add_separator()
@@ -885,25 +1337,6 @@ except Exception as e:
 # CALLBACKS
 # ===============================================
 
-def apply_fft_config():
-    with analysis_lock:
-        fft_settings["axis"] = dpg.get_value("cfg_axis")
-        nfft_val = dpg.get_value("cfg_nfft")
-        fft_settings["nfft"] = int(nfft_val[0]) if isinstance(nfft_val, (list, tuple)) else int(nfft_val)
-        fft_settings["window"] = dpg.get_value("cfg_window")
-        fft_settings["auto_peaks"] = dpg.get_value("cfg_auto_peaks")
-        fft_settings["num_peaks"] = max(1, int(dpg.get_value("cfg_num_peaks")))
-        fft_settings["peak_threshold"] = dpg.get_value("cfg_peak_thresh")
-        
-        minf = float(dpg.get_value("freq_min_slider"))
-        maxf = float(dpg.get_value("freq_max_slider"))
-        if minf > maxf:
-            minf, maxf = maxf, minf
-            dpg.set_value("freq_min_slider", minf)
-            dpg.set_value("freq_max_slider", maxf)
-        fft_settings["min_freq"] = minf
-        fft_settings["max_freq"] = maxf
-
 def export_fft_csv():
     with analysis_lock:
         f = fft_freqs.copy()
@@ -986,7 +1419,13 @@ while dpg.is_dearpygui_running():
 
     selected_axis = dpg.get_value('cfg_axis')
     data_src = x_data if selected_axis == "X" else (y_data if selected_axis == "Y" else z_data)
-    fixed_axes = True
+    fixed_axes = dpg.get_value("cfg_fft_fixed_axes") if dpg.does_item_exist("cfg_fft_fixed_axes") else True
+
+    if dpg.does_item_exist("lost_packets_txt"):
+        dpg.set_value("lost_packets_txt", str(lost_packets_counter))
+        
+    if fft_is_invalid:
+        update_status("⚠️ FFT Invalid: Data Packet Loss Detected!", (255, 80, 80))
 
 
 
@@ -999,43 +1438,44 @@ while dpg.is_dearpygui_running():
             if t_len > 10:
                 last_plot_update = now
                 req = int(min(t_len, max(2, view_window / DT)))
-                t_list = list(itertools.islice(t_data, t_len - req, t_len))
-                d_list = list(itertools.islice(data_src, t_len - req, t_len))
+                t_list = list(t_data)[-req:]
+                d_list = list(data_src)[-req:]
             else:
                 t_list, d_list = [], []
         
         if t_list:
             last_t_plot, last_d_plot = downsample_for_plot(t_list, d_list)
-            dpg.set_value("line_signal", [last_t_plot, last_d_plot])
+            if last_t_plot:
+                dpg.set_value("line_signal", [last_t_plot, last_d_plot])
 
-            t_end = last_t_plot[-1]
-            
-            # Snap rolling (stepped scrolling): X-axis limits advance in steps of 10% of the window size.
-            # This keeps the plot grid lines completely stationary most of the time, eliminating motion sickness.
-            step_size = max(0.02, view_window / 10.0)
-            t_end_aligned = np.ceil(t_end / step_size) * step_size
-            t_start_aligned = t_end_aligned - view_window
-            dpg.set_axis_limits("time_x", t_start_aligned, t_end_aligned)
-
-            time_autoscale = dpg.get_value("time_autoscale")
-            if time_autoscale:
-                # Autoscaling based on current window with padding & EMA smoothing to prevent flickering
-                ymin_data = np.min(d_list)
-                ymax_data = np.max(d_list)
-                y_range = ymax_data - ymin_data
-                if y_range < 0.01:
-                    y_range = 0.01
+                t_end = last_t_plot[-1]
                 
-                # Apply 15% padding
-                target_ymin = ymin_data - 0.15 * y_range
-                target_ymax = ymax_data + 0.15 * y_range
+                # Snap rolling (stepped scrolling): X-axis limits advance in steps of 10% of the window size.
+                # This keeps the plot grid lines completely stationary most of the time, eliminating motion sickness.
+                step_size = max(0.02, view_window / 10.0)
+                t_end_aligned = np.ceil(t_end / step_size) * step_size
+                t_start_aligned = t_end_aligned - view_window
+                dpg.set_axis_limits("time_x", t_start_aligned, t_end_aligned)
 
-                # Smooth with Exponential Moving Average (EMA)
-                alpha = 0.10
-                smoothed_ymin = smoothed_ymin + alpha * (target_ymin - smoothed_ymin)
-                smoothed_ymax = smoothed_ymax + alpha * (target_ymax - smoothed_ymax)
+                time_autoscale = dpg.get_value("time_autoscale")
+                if time_autoscale:
+                    # Autoscaling based on current window with padding & EMA smoothing to prevent flickering
+                    ymin_data = np.min(d_list)
+                    ymax_data = np.max(d_list)
+                    y_range = ymax_data - ymin_data
+                    if y_range < 0.01:
+                        y_range = 0.01
+                    
+                    # Apply 15% padding
+                    target_ymin = ymin_data - 0.15 * y_range
+                    target_ymax = ymax_data + 0.15 * y_range
 
-                dpg.set_axis_limits("time_y", smoothed_ymin, smoothed_ymax)
+                    # Smooth with Exponential Moving Average (EMA)
+                    alpha = 0.10
+                    smoothed_ymin = smoothed_ymin + alpha * (target_ymin - smoothed_ymin)
+                    smoothed_ymax = smoothed_ymax + alpha * (target_ymax - smoothed_ymax)
+
+                    dpg.set_axis_limits("time_y", smoothed_ymin, smoothed_ymax)
             else:
                 # Custom user limits (modified via GUI inputs, following current standard by default)
                 try:
@@ -1067,18 +1507,47 @@ while dpg.is_dearpygui_running():
 
         minf = fft_settings["min_freq"]
         maxf = fft_settings["max_freq"]
-        mask = (freqs >= minf) & (freqs <= maxf)
-        f_plot = freqs[mask] if np.any(mask) else freqs
-        m_plot = mags[mask] if np.any(mask) else mags
+        zoom_active = fft_settings.get("zoom_fft", False)
 
+        if zoom_active:
+            # For zoom FFT, freqs/mags are already band-limited by analysis_thread
+            f_plot = freqs
+            m_plot = mags
+        else:
+            # For standard FFT, extract the display band
+            mask = (freqs >= minf) & (freqs <= maxf)
+            f_plot = freqs[mask] if np.any(mask) else freqs
+            m_plot = mags[mask] if np.any(mask) else mags
+
+        # Min-max envelope downsampling to preserve visual peaks
         if len(f_plot) > PLOT_POINT_BUDGET:
-            step = max(1, len(f_plot) // PLOT_POINT_BUDGET)
-            f_plot = f_plot[::step]
-            m_plot = m_plot[::step]
+            n_bins = PLOT_POINT_BUDGET // 2
+            f_arr = np.array(f_plot)
+            m_arr = np.array(m_plot)
+            bin_edges = np.linspace(0, len(f_arr), n_bins + 1, dtype=int)
+            f_out = []
+            m_out = []
+            for b in range(n_bins):
+                s, e = bin_edges[b], bin_edges[b + 1]
+                if s >= e:
+                    continue
+                seg_m = m_arr[s:e]
+                seg_f = f_arr[s:e]
+                imin = np.argmin(seg_m)
+                imax = np.argmax(seg_m)
+                if imin <= imax:
+                    f_out.extend([seg_f[imin], seg_f[imax]])
+                    m_out.extend([seg_m[imin], seg_m[imax]])
+                else:
+                    f_out.extend([seg_f[imax], seg_f[imin]])
+                    m_out.extend([seg_m[imax], seg_m[imin]])
+            f_plot = np.array(f_out)
+            m_plot = np.array(m_out)
 
         last_f_plot = f_plot
         last_m_plot = m_plot
-        dpg.set_value("fft_line", [f_plot.tolist(), m_plot.tolist()])
+        dpg.set_value("fft_line", [f_plot.tolist() if hasattr(f_plot, 'tolist') else list(f_plot),
+                                   m_plot.tolist() if hasattr(m_plot, 'tolist') else list(m_plot)])
 
         if peaks:
             pf = [p[0] for p in peaks if minf <= p[0] <= maxf]

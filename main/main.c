@@ -16,14 +16,13 @@
 #include <stdio.h>
 #include <string.h>
 
-
 // ===============================================
 // USER CONFIG — CHANGE ONLY THIS SECTION
 // ===============================================
 #define WIFI_SSID "WINSDC-8"
 #define WIFI_PASSWORD "123456789"
 
-#define STATIC_IP "192.168.137.63"
+#define STATIC_IP "192.168.137.62"
 #define GATEWAY_IP "192.168.137.1"
 #define NETMASK "255.255.255.0"
 
@@ -82,6 +81,7 @@ typedef enum {
 
 static volatile system_state_t g_system_state = STATE_IDLE;
 static volatile uint64_t g_last_activity_us = 0;
+static volatile uint32_t g_fifo_overrun_count = 0;
 
 // ===============================================
 // GLOBAL STATE
@@ -89,23 +89,24 @@ static volatile uint64_t g_last_activity_us = 0;
 static volatile bool wifi_connected = false;
 static volatile bool streaming_enabled = false;
 struct sockaddr_in g_udp_dest = {
-    .sin_family = AF_INET,
-    .sin_addr.s_addr = 0,
-    .sin_port = 0
-};
+    .sin_family = AF_INET, .sin_addr.s_addr = 0, .sin_port = 0};
 
 spi_device_handle_t iis3dwb_spi;
 static QueueHandle_t fifo_queue;
 
 // Buffers
 static iis3dwb_fifo_out_raw_t g_raw_fifo[FIFO_BATCH_SIZE];
+
+typedef enum { AXIS_X = 0, AXIS_Y = 1, AXIS_Z = 2 } axis_select_t;
+
+static volatile axis_select_t g_selected_axis = AXIS_X;
+
 typedef struct __attribute__((packed)) {
   uint32_t seq;
-  int16_t x[512];
-  int16_t y[512];
-  int16_t z[512];
+  int16_t data[1024];
   uint16_t count;
   uint64_t timestamp_us;
+  uint8_t axis;
 } fifo_packet_t;
 
 static fifo_packet_t g_packet;
@@ -113,13 +114,13 @@ static fifo_packet_t g_packet;
 // ===============================================
 // SELF-TEST & CALIBRATION TYPES
 // ===============================================
-#define ST_MIN_MG  800.0f   // AN5444: minimum acceptable delta
-#define ST_MAX_MG  3200.0f  // AN5444: maximum acceptable delta
-#define ST_SAMPLES_DISCARD  10
-#define ST_SAMPLES_AVERAGE  5
+#define ST_MIN_MG 800.0f  // AN5444: minimum acceptable delta
+#define ST_MAX_MG 3200.0f // AN5444: maximum acceptable delta
+#define ST_SAMPLES_DISCARD 10
+#define ST_SAMPLES_AVERAGE 5
 #define CAL_SAMPLES_DISCARD 20
 #define CAL_SAMPLES_AVERAGE 50
-#define NVS_CAL_NAMESPACE   "iis3dwb_cal"
+#define NVS_CAL_NAMESPACE "iis3dwb_cal"
 
 typedef struct {
   bool passed;
@@ -396,42 +397,88 @@ void idle_monitor_task(void *pvParameters) {
 void sensor_task(void *pvParameters) {
   stmdev_ctx_t *ctx = (stmdev_ctx_t *)pvParameters;
 
+  // Software accumulator buffer to batch 1024 samples
+  static int16_t accum_buf[1024];
+  static uint16_t accum_count = 0;
+  static uint32_t packet_seq = 0;
+
+  // Double-buffer: use two packet buffers to avoid blocking on queue copy
+  static fifo_packet_t pkt_buf[2];
+  int pkt_idx = 0;
+
   while (1) {
     // Only read FIFO when actively streaming and WiFi is up
     if (g_system_state != STATE_STREAMING || !streaming_enabled ||
         !wifi_connected) {
+      accum_count = 0;
       // Long delay when idle — lets CPU enter auto light sleep
       vTaskDelay(pdMS_TO_TICKS(200));
       continue;
     }
 
-    uint16_t level = 0;
-    iis3dwb_fifo_data_level_get(ctx, &level);
+    // Check for FIFO overrun before reading
+    iis3dwb_fifo_status_t fifo_status;
+    iis3dwb_fifo_status_get(ctx, &fifo_status);
+    uint16_t level = fifo_status.fifo_level;
 
-    if (level >= FIFO_BATCH_SIZE) {
-      iis3dwb_fifo_out_multi_raw_get(ctx, g_raw_fifo, FIFO_BATCH_SIZE);
+    if (fifo_status.fifo_ovr) {
+      g_fifo_overrun_count++;
+      printf("[SENSOR] FIFO OVERRUN #%lu — flushing and resetting\n",
+             (unsigned long)g_fifo_overrun_count);
+      // Reset FIFO to clear overrun state
+      iis3dwb_fifo_mode_set(ctx, IIS3DWB_BYPASS_MODE);
+      vTaskDelay(pdMS_TO_TICKS(1));
+      iis3dwb_fifo_mode_set(ctx, IIS3DWB_STREAM_MODE);
+      accum_count = 0;
+      continue;
+    }
+
+    if (level > 0) {
+      // Empty the hardware FIFO in chunks of max 512 to prevent overflows
+      uint16_t to_read = (level > FIFO_BATCH_SIZE) ? FIFO_BATCH_SIZE : level;
+      iis3dwb_fifo_out_multi_raw_get(ctx, g_raw_fifo, to_read);
       uint64_t t2 = esp_timer_get_time();
 
-      g_packet.count = FIFO_BATCH_SIZE;
-      g_packet.timestamp_us = t2;
+      axis_select_t current_axis = g_selected_axis;
 
-      for (int i = 0; i < FIFO_BATCH_SIZE; i++) {
-        g_packet.x[i] =
-            (int16_t)(g_raw_fifo[i].data[1] << 8 | g_raw_fifo[i].data[0]);
-        g_packet.y[i] =
-            (int16_t)(g_raw_fifo[i].data[3] << 8 | g_raw_fifo[i].data[2]);
-        g_packet.z[i] =
-            (int16_t)(g_raw_fifo[i].data[5] << 8 | g_raw_fifo[i].data[4]);
-      }
+      for (uint16_t i = 0; i < to_read; i++) {
+        int16_t sample = 0;
+        if (current_axis == AXIS_X) {
+          sample = (int16_t)(g_raw_fifo[i].data[1] << 8 | g_raw_fifo[i].data[0]);
+        } else if (current_axis == AXIS_Y) {
+          sample = (int16_t)(g_raw_fifo[i].data[3] << 8 | g_raw_fifo[i].data[2]);
+        } else {
+          sample = (int16_t)(g_raw_fifo[i].data[5] << 8 | g_raw_fifo[i].data[4]);
+        }
 
-      if (xQueueSend(fifo_queue, &g_packet, 0) != pdPASS) {
-        printf("[WARN] UDP queue full — dropped batch\n");
+        accum_buf[accum_count++] = sample;
+
+        // When accumulator reaches 1024 samples, pack and send via double-buffer
+        if (accum_count >= 1024) {
+          fifo_packet_t *pkt = &pkt_buf[pkt_idx];
+          pkt->seq = packet_seq++;
+          memcpy(pkt->data, accum_buf, sizeof(pkt->data));
+          pkt->count = 1024;
+          pkt->timestamp_us = t2;
+          pkt->axis = (current_axis == AXIS_X) ? 'X' : ((current_axis == AXIS_Y) ? 'Y' : 'Z');
+
+          if (xQueueSend(fifo_queue, pkt, 0) != pdPASS) {
+            // Queue full, packet dropped, but sequence still incremented to preserve continuity tracking on RX side
+          }
+          pkt_idx ^= 1; // Swap to other buffer
+          accum_count = 0;
+        }
       }
 
       // Update activity timestamp
       g_last_activity_us = t2;
+
+      // Tight loop: yield immediately to re-check FIFO if more data may be pending
+      taskYIELD();
+    } else {
+      // FIFO empty — short delay before re-polling (1 tick)
+      vTaskDelay(1);
     }
-    vTaskDelay(1);
   }
 }
 
@@ -445,6 +492,10 @@ void transmission_task(void *pvParameters) {
     vTaskDelete(NULL);
   }
 
+  // Enlarge send buffer for burst tolerance
+  int sndbuf = 32768;
+  setsockopt(sock, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+
   if (g_udp_dest.sin_addr.s_addr == 0) {
     g_udp_dest.sin_addr.s_addr = inet_addr(UDP_TARGET_IP);
     g_udp_dest.sin_port = htons(UDP_PORT);
@@ -453,14 +504,14 @@ void transmission_task(void *pvParameters) {
 
   fifo_packet_t pkt;
 
-  printf("[UDP] Ready transmission socket (Target: %s:%d)\n",
-         inet_ntoa(g_udp_dest.sin_addr), ntohs(g_udp_dest.sin_port));
+  printf("[UDP] Ready transmission socket (Target: %s:%d, sndbuf=%d)\n",
+         inet_ntoa(g_udp_dest.sin_addr), ntohs(g_udp_dest.sin_port), sndbuf);
 
   while (1) {
-    if (xQueueReceive(fifo_queue, &pkt, pdMS_TO_TICKS(1000)) == pdPASS &&
+    if (xQueueReceive(fifo_queue, &pkt, pdMS_TO_TICKS(100)) == pdPASS &&
         streaming_enabled && wifi_connected) {
-      int sent = sendto(sock, &pkt, sizeof(pkt), 0, (struct sockaddr *)&g_udp_dest,
-                        sizeof(g_udp_dest));
+      int sent = sendto(sock, &pkt, sizeof(pkt), 0,
+                        (struct sockaddr *)&g_udp_dest, sizeof(g_udp_dest));
       if (sent < 0) {
         printf("[UDP ERROR] sendto() failed: %d\n", errno);
       }
@@ -540,8 +591,7 @@ static bool nvs_load_calibration(float *x, float *y, float *z) {
 static void apply_offset_registers(stmdev_ctx_t *ctx, float x_mg, float y_mg,
                                    float z_mg) {
   // Determine weight: use 1 mg/LSB if all offsets fit in [-127,127]
-  float max_abs =
-      fmaxf(fabsf(x_mg), fmaxf(fabsf(y_mg), fabsf(z_mg)));
+  float max_abs = fmaxf(fabsf(x_mg), fmaxf(fabsf(y_mg), fabsf(z_mg)));
   iis3dwb_usr_off_w_t weight;
   float lsb;
   if (max_abs <= 127.0f) {
@@ -821,7 +871,8 @@ void remote_control_task(void *pvParameters) {
 
         struct sockaddr_in client_addr;
         socklen_t client_addr_len = sizeof(client_addr);
-        if (getpeername(client, (struct sockaddr *)&client_addr, &client_addr_len) == 0) {
+        if (getpeername(client, (struct sockaddr *)&client_addr,
+                        &client_addr_len) == 0) {
           g_udp_dest.sin_addr = client_addr.sin_addr;
         } else {
           g_udp_dest.sin_addr.s_addr = inet_addr(UDP_TARGET_IP);
@@ -833,11 +884,13 @@ void remote_control_task(void *pvParameters) {
         } else if (g_system_state == STATE_STREAMING) {
           send(client, "OK: Already streaming\n", 22, 0);
         } else {
+          // Disable WiFi power save for maximum throughput during streaming
+          esp_wifi_set_ps(WIFI_PS_NONE);
           sensor_start_streaming(ctx);
           streaming_enabled = true;
           g_system_state = STATE_STREAMING;
           g_last_activity_us = esp_timer_get_time();
-          
+
           char resp_buf[64];
           snprintf(resp_buf, sizeof(resp_buf), "OK: Streaming to %s:%d\n",
                    inet_ntoa(g_udp_dest.sin_addr), target_port);
@@ -855,6 +908,8 @@ void remote_control_task(void *pvParameters) {
           sensor_power_down(ctx);
           g_system_state = STATE_IDLE;
           g_last_activity_us = esp_timer_get_time();
+          // Re-enable WiFi power save when idle
+          esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
           send(client, "OK: Stopped (sensor off)\n", 25, 0);
           printf("[STATE] STREAMING → IDLE\n");
         }
@@ -889,6 +944,25 @@ void remote_control_task(void *pvParameters) {
           send(client, resp, strlen(resp), 0);
         }
       }
+      // ---- SET_AXIS ----
+      else if (strncmp(cmd, "SET_AXIS ", 9) == 0) {
+        char axis_char = cmd[9];
+        if (axis_char == 'X' || axis_char == 'x') {
+          g_selected_axis = AXIS_X;
+          send(client, "OK: Axis set to X\n", 18, 0);
+          printf("[STATE] Axis set to X\n");
+        } else if (axis_char == 'Y' || axis_char == 'y') {
+          g_selected_axis = AXIS_Y;
+          send(client, "OK: Axis set to Y\n", 18, 0);
+          printf("[STATE] Axis set to Y\n");
+        } else if (axis_char == 'Z' || axis_char == 'z') {
+          g_selected_axis = AXIS_Z;
+          send(client, "OK: Axis set to Z\n", 18, 0);
+          printf("[STATE] Axis set to Z\n");
+        } else {
+          send(client, "ERROR: Use X, Y, or Z\n", 22, 0);
+        }
+      }
       // ---- STATUS ----
       else if (strcmp(cmd, "STATUS") == 0) {
         char resp[256];
@@ -896,15 +970,18 @@ void remote_control_task(void *pvParameters) {
         uint64_t idle_s = (now - g_last_activity_us) / 1000000ULL;
         int n = snprintf(
             resp, sizeof(resp),
-            "State: %s | WiFi: %s | FS: ±%dg | Idle: %llus\n",
-            state_to_string(g_system_state),
-            wifi_connected ? "OK" : "DOWN", fs_to_int(g_full_scale),
-            (unsigned long long)idle_s);
+            "State: %s | WiFi: %s | FS: ±%dg | Axis: %c | Idle: %llus | FIFO_OVR: %lu\n",
+            state_to_string(g_system_state), wifi_connected ? "OK" : "DOWN",
+            fs_to_int(g_full_scale),
+            g_selected_axis == AXIS_X ? 'X'
+                                      : (g_selected_axis == AXIS_Y ? 'Y' : 'Z'),
+            (unsigned long long)idle_s,
+            (unsigned long)g_fifo_overrun_count);
         if (g_calibration_active) {
-          n += snprintf(
-              resp + n, sizeof(resp) - n,
-              "Cal: ACTIVE (X=%.1f Y=%.1f Z=%.1f mg)\n",
-              g_cal_offset_x_mg, g_cal_offset_y_mg, g_cal_offset_z_mg);
+          n +=
+              snprintf(resp + n, sizeof(resp) - n,
+                       "Cal: ACTIVE (X=%.1f Y=%.1f Z=%.1f mg)\n",
+                       g_cal_offset_x_mg, g_cal_offset_y_mg, g_cal_offset_z_mg);
         } else {
           n += snprintf(resp + n, sizeof(resp) - n, "Cal: NONE\n");
         }
@@ -930,8 +1007,8 @@ void remote_control_task(void *pvParameters) {
           self_test_result_t st = perform_self_test(ctx);
           send(client, st.detail, strlen(st.detail), 0);
           if (!st.passed) {
-            send(client,
-                 "ERROR: Self-test FAILED — aborting calibration\n", 48, 0);
+            send(client, "ERROR: Self-test FAILED — aborting calibration\n", 48,
+                 0);
           } else {
             send(client,
                  "Step 2/2: Calibrating (keep sensor still on flat "
@@ -945,8 +1022,8 @@ void remote_control_task(void *pvParameters) {
       // ---- UNKNOWN ----
       else {
         send(client,
-             "Commands: START STOP SET_FS N STATUS SELF_TEST CALIBRATE\n",
-             58, 0);
+             "Commands: START STOP SET_FS N STATUS SELF_TEST CALIBRATE\n", 58,
+             0);
       }
     }
     close(client);
@@ -1019,7 +1096,7 @@ void app_main(void) {
   // Enable automatic light sleep
   power_management_init();
 
-  fifo_queue = xQueueCreate(8, sizeof(fifo_packet_t));
+  fifo_queue = xQueueCreate(32, sizeof(fifo_packet_t));
 
   // Create tasks
   xTaskCreatePinnedToCore(sensor_task, "Sensor", 8192, &ctx, 5, NULL, 0);
