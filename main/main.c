@@ -1,6 +1,8 @@
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
 #include "esp_event.h"
+#include "esp_http_client.h"
+#include "esp_https_ota.h"
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_pm.h"
@@ -22,7 +24,7 @@
 #define WIFI_SSID "WINSDC-8"
 #define WIFI_PASSWORD "123456789"
 
-#define STATIC_IP "192.168.137.62"
+#define STATIC_IP "192.168.137.69"
 #define GATEWAY_IP "192.168.137.1"
 #define NETMASK "255.255.255.0"
 
@@ -444,26 +446,33 @@ void sensor_task(void *pvParameters) {
       for (uint16_t i = 0; i < to_read; i++) {
         int16_t sample = 0;
         if (current_axis == AXIS_X) {
-          sample = (int16_t)(g_raw_fifo[i].data[1] << 8 | g_raw_fifo[i].data[0]);
+          sample =
+              (int16_t)(g_raw_fifo[i].data[1] << 8 | g_raw_fifo[i].data[0]);
         } else if (current_axis == AXIS_Y) {
-          sample = (int16_t)(g_raw_fifo[i].data[3] << 8 | g_raw_fifo[i].data[2]);
+          sample =
+              (int16_t)(g_raw_fifo[i].data[3] << 8 | g_raw_fifo[i].data[2]);
         } else {
-          sample = (int16_t)(g_raw_fifo[i].data[5] << 8 | g_raw_fifo[i].data[4]);
+          sample =
+              (int16_t)(g_raw_fifo[i].data[5] << 8 | g_raw_fifo[i].data[4]);
         }
 
         accum_buf[accum_count++] = sample;
 
-        // When accumulator reaches 1024 samples, pack and send via double-buffer
+        // When accumulator reaches 1024 samples, pack and send via
+        // double-buffer
         if (accum_count >= 1024) {
           fifo_packet_t *pkt = &pkt_buf[pkt_idx];
           pkt->seq = packet_seq++;
           memcpy(pkt->data, accum_buf, sizeof(pkt->data));
           pkt->count = 1024;
           pkt->timestamp_us = t2;
-          pkt->axis = (current_axis == AXIS_X) ? 'X' : ((current_axis == AXIS_Y) ? 'Y' : 'Z');
+          pkt->axis = (current_axis == AXIS_X)
+                          ? 'X'
+                          : ((current_axis == AXIS_Y) ? 'Y' : 'Z');
 
           if (xQueueSend(fifo_queue, pkt, 0) != pdPASS) {
-            // Queue full, packet dropped, but sequence still incremented to preserve continuity tracking on RX side
+            // Queue full, packet dropped, but sequence still incremented to
+            // preserve continuity tracking on RX side
           }
           pkt_idx ^= 1; // Swap to other buffer
           accum_count = 0;
@@ -473,7 +482,8 @@ void sensor_task(void *pvParameters) {
       // Update activity timestamp
       g_last_activity_us = t2;
 
-      // Tight loop: yield immediately to re-check FIFO if more data may be pending
+      // Tight loop: yield immediately to re-check FIFO if more data may be
+      // pending
       taskYIELD();
     } else {
       // FIFO empty — short delay before re-polling (1 tick)
@@ -800,6 +810,35 @@ static calibration_result_t perform_calibration(stmdev_ctx_t *ctx) {
 }
 
 // ===============================================
+// OTA UPDATE TASK
+// ===============================================
+void ota_update_task(void *pvParameter) {
+  char *url = (char *)pvParameter;
+  printf("[OTA] Starting OTA from URL: %s\n", url);
+
+  esp_http_client_config_t config = {
+      .url = url,
+      .skip_cert_common_name_check = true,
+  };
+
+  esp_https_ota_config_t ota_config = {
+      .http_config = &config,
+  };
+
+  esp_err_t ret = esp_https_ota(&ota_config);
+  if (ret == ESP_OK) {
+    printf("[OTA] OTA upgrade successful! Rebooting...\n");
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    esp_restart();
+  } else {
+    printf("[OTA] OTA upgrade failed (err = %d)\n", ret);
+  }
+
+  free(url);
+  vTaskDelete(NULL);
+}
+
+// ===============================================
 // TCP CONTROL SERVER
 // ===============================================
 // Commands:
@@ -809,6 +848,7 @@ static calibration_result_t perform_calibration(stmdev_ctx_t *ctx) {
 //   STATUS    — report current state
 //   SELF_TEST — run hardware self-test (must be IDLE)
 //   CALIBRATE — run zero-g offset calibration (must be IDLE, flat surface)
+//   OTA       - trigger over-the-air update (must be IDLE)
 //
 void remote_control_task(void *pvParameters) {
   stmdev_ctx_t *ctx = (stmdev_ctx_t *)pvParameters;
@@ -828,7 +868,7 @@ void remote_control_task(void *pvParameters) {
   printf("[TCP] Control server on port %d\n", TCP_CONTROL_PORT);
   printf("   → nc %s %d\n", STATIC_IP, TCP_CONTROL_PORT);
   printf("   → Commands: START | STOP | SET_FS N | STATUS | SELF_TEST | "
-         "CALIBRATE\n");
+         "CALIBRATE | OTA <url>\n");
 
   while (1) {
     // accept() blocks here — CPU can auto-sleep while waiting
@@ -838,7 +878,7 @@ void remote_control_task(void *pvParameters) {
       continue;
     }
 
-    char buf[64] = {0};
+    char buf[256] = {0};
     int len = recv(client, buf, sizeof(buf) - 1, 0);
 
     if (len > 0) {
@@ -970,13 +1010,13 @@ void remote_control_task(void *pvParameters) {
         uint64_t idle_s = (now - g_last_activity_us) / 1000000ULL;
         int n = snprintf(
             resp, sizeof(resp),
-            "State: %s | WiFi: %s | FS: ±%dg | Axis: %c | Idle: %llus | FIFO_OVR: %lu\n",
+            "State: %s | WiFi: %s | FS: ±%dg | Axis: %c | Idle: %llus | "
+            "FIFO_OVR: %lu\n",
             state_to_string(g_system_state), wifi_connected ? "OK" : "DOWN",
             fs_to_int(g_full_scale),
             g_selected_axis == AXIS_X ? 'X'
                                       : (g_selected_axis == AXIS_Y ? 'Y' : 'Z'),
-            (unsigned long long)idle_s,
-            (unsigned long)g_fifo_overrun_count);
+            (unsigned long long)idle_s, (unsigned long)g_fifo_overrun_count);
         if (g_calibration_active) {
           n +=
               snprintf(resp + n, sizeof(resp) - n,
@@ -1019,11 +1059,39 @@ void remote_control_task(void *pvParameters) {
           }
         }
       }
+      // ---- OTA ----
+      else if (strncmp(cmd, "OTA ", 4) == 0) {
+        if (g_system_state != STATE_IDLE) {
+          send(client, "ERROR: Must be IDLE (send STOP first)\n", 39, 0);
+        } else {
+          char *url = cmd + 4;
+          while (*url && *url <= ' ') {
+            url++;
+          }
+          if (strlen(url) == 0) {
+            send(client, "ERROR: URL required\n", 20, 0);
+          } else {
+            char *ota_url = strdup(url);
+            if (ota_url) {
+              if (xTaskCreate(ota_update_task, "ota_task", 8192, ota_url, 5,
+                              NULL) != pdPASS) {
+                free(ota_url);
+                send(client, "ERROR: Failed to create OTA task\n", 33, 0);
+              } else {
+                send(client, "OK: OTA task started\n", 21, 0);
+              }
+            } else {
+              send(client, "ERROR: Out of memory\n", 21, 0);
+            }
+          }
+        }
+      }
       // ---- UNKNOWN ----
       else {
         send(client,
-             "Commands: START STOP SET_FS N STATUS SELF_TEST CALIBRATE\n", 58,
-             0);
+             "Commands: START STOP SET_FS N STATUS SELF_TEST CALIBRATE OTA "
+             "<url>\n",
+             67, 0);
       }
     }
     close(client);
