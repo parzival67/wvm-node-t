@@ -1,7 +1,17 @@
 idf_component_register(
     SRCS 
         "main.c"
-    INCLUDE_DIRS "."  
+        "src/nvs_config.c"
+        "src/wifi_manager.c"
+        "src/mqtt_manager.c"
+        "src/ota_manager.c"
+        "src/acquisition.c"
+        "src/device_manager.c"
+        "src/command_router.c"
+        "src/scheduler.c"
+    INCLUDE_DIRS 
+        "."  
+        "include"
     REQUIRES 
         driver
         iis3dwb
@@ -10,4 +20,6 @@ idf_component_register(
         esp_wifi
         esp_https_ota
         esp_http_client
+        mqtt
+        json
 )

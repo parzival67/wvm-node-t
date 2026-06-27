@@ -1,0 +1,332 @@
+import time
+import socket
+import json
+import threading
+import paho.mqtt.client as mqtt
+from .device import WVMDevice
+
+
+class WVMService:
+    RECONNECT_DELAY_SEC = 5
+    STALE_CHECK_INTERVAL_SEC = 10
+
+    def __init__(self, broker_ip="192.168.137.1", broker_port=1883, base_udp_port=12345):
+        self.broker_ip = broker_ip
+        self.broker_port = broker_port
+        self.base_udp_port = base_udp_port
+        self.next_udp_port = base_udp_port
+
+        self.devices = {}          # name -> WVMDevice
+        self.devices_lock = threading.Lock()
+
+        # Log storage
+        self.logs_list = []
+        self.logs_lock = threading.Lock()
+        self.log_callback = None   # Set by GUI to receive live updates
+
+        # MQTT state
+        self.mqtt_connected = False
+        self._client = None
+        self._running = False
+        self._reconnect_thread = None
+
+        # Local IP of the hotspot / bridge interface
+        self.local_ip = self._detect_local_ip()
+
+    # ------------------------------------------------------------------ #
+    #  Logging
+    # ------------------------------------------------------------------ #
+
+    def log(self, message):
+        timestamp = time.strftime("[%H:%M:%S]")
+        line = f"{timestamp} {message}"
+        with self.logs_lock:
+            self.logs_list.append(line)
+            if len(self.logs_list) > 300:
+                self.logs_list.pop(0)
+        cb = self.log_callback
+        if cb:
+            try:
+                cb(line)
+            except Exception:
+                pass
+        else:
+            print(line)
+
+    def clear_logs(self, sender=None, app_data=None):
+        with self.logs_lock:
+            self.logs_list.clear()
+        try:
+            import dearpygui.dearpygui as dpg
+            if dpg.does_item_exist("log_container"):
+                dpg.delete_item("log_container", children_only=True)
+        except Exception:
+            pass
+        self.log("Logs cleared.")
+
+    def copy_logs(self, sender=None, app_data=None):
+        try:
+            import dearpygui.dearpygui as dpg
+            with self.logs_lock:
+                text = "\n".join(self.logs_list)
+            dpg.set_clipboard_text(text)
+            self.log("Logs copied to clipboard.")
+        except Exception as e:
+            self.log(f"Copy failed: {e}")
+
+    # ------------------------------------------------------------------ #
+    #  Network helpers
+    # ------------------------------------------------------------------ #
+
+    def _detect_local_ip(self):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect((self.broker_ip, 1))
+            return s.getsockname()[0]
+        except Exception:
+            return "192.168.137.1"
+        finally:
+            s.close()
+
+    # ------------------------------------------------------------------ #
+    #  Lifecycle
+    # ------------------------------------------------------------------ #
+
+    def start(self):
+        if self._running:
+            return
+        self._running = True
+        self.local_ip = self._detect_local_ip()
+        self.log(f"WVM Service starting — local IP: {self.local_ip}")
+        self._connect_mqtt()
+
+        # Background threads
+        threading.Thread(target=self._metrics_loop, daemon=True, name="MetricsLoop").start()
+        threading.Thread(target=self._stale_device_loop, daemon=True, name="StaleLoop").start()
+
+    def stop(self):
+        self._running = False
+        self._disconnect_mqtt()
+        with self.devices_lock:
+            for dev in list(self.devices.values()):
+                try:
+                    dev.stop_streaming()
+                except Exception:
+                    pass
+        self.log("Service stopped.")
+
+    def restart_mqtt(self):
+        """Disconnect and reconnect MQTT without affecting devices."""
+        self.log("Restarting MQTT connection...")
+        self._disconnect_mqtt()
+        time.sleep(1.0)
+        self._connect_mqtt()
+
+    # ------------------------------------------------------------------ #
+    #  MQTT internal
+    # ------------------------------------------------------------------ #
+
+    def _build_client(self):
+        try:
+            client = mqtt.Client(
+                callback_api_version=mqtt.CallbackAPIVersion.VERSION2
+                if hasattr(mqtt, "CallbackAPIVersion") else None
+            )
+        except Exception:
+            client = mqtt.Client()
+        client.on_connect    = self._on_connect
+        client.on_disconnect = self._on_disconnect
+        client.on_message    = self._on_message
+        return client
+
+    def _connect_mqtt(self):
+        try:
+            self._client = self._build_client()
+            self._client.connect(self.broker_ip, self.broker_port, keepalive=60)
+            self._client.loop_start()
+        except Exception as e:
+            self.log(f"MQTT connect error: {e}. Will retry in {self.RECONNECT_DELAY_SEC}s.")
+            self.mqtt_connected = False
+            self._schedule_reconnect()
+
+    def _disconnect_mqtt(self):
+        self.mqtt_connected = False
+        if self._client:
+            try:
+                self._client.loop_stop()
+                self._client.disconnect()
+            except Exception:
+                pass
+            self._client = None
+
+    def _schedule_reconnect(self):
+        if self._reconnect_thread and self._reconnect_thread.is_alive():
+            return
+
+        def _reconnect():
+            time.sleep(self.RECONNECT_DELAY_SEC)
+            if self._running and not self.mqtt_connected:
+                self.log("Attempting MQTT reconnect...")
+                self._connect_mqtt()
+
+        self._reconnect_thread = threading.Thread(target=_reconnect, daemon=True, name="MqttReconnect")
+        self._reconnect_thread.start()
+
+    # ------------------------------------------------------------------ #
+    #  MQTT callbacks
+    # ------------------------------------------------------------------ #
+
+    def _on_connect(self, client, userdata, flags, reason_code, properties=None):
+        rc = reason_code if isinstance(reason_code, int) else reason_code.value
+        if rc == 0:
+            self.mqtt_connected = True
+            self.log(f"MQTT connected to {self.broker_ip}:{self.broker_port}")
+            client.subscribe("wvm/+/status", qos=0)
+            self.log("Subscribed to wvm/+/status (wildcard)")
+        else:
+            self.log(f"MQTT connection refused (code {rc}). Will retry.")
+            self._schedule_reconnect()
+
+    def _on_disconnect(self, client, userdata, flags, reason_code, properties=None):
+        rc = reason_code if isinstance(reason_code, int) else (
+            reason_code.value if hasattr(reason_code, "value") else str(reason_code)
+        )
+        self.mqtt_connected = False
+        if self._running:
+            self.log(f"MQTT disconnected (code {rc}). Reconnecting...")
+            self._schedule_reconnect()
+
+    def _on_message(self, client, userdata, msg):
+        try:
+            parts = msg.topic.split("/")
+            if len(parts) < 3:
+                return
+            device_name = parts[1]
+
+            try:
+                payload = json.loads(msg.payload.decode("utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError) as e:
+                self.log(f"Bad payload on {msg.topic}: {e}")
+                return
+
+            state = payload.get("state", "UNKNOWN")
+            rssi  = payload.get("rssi", -127)
+
+            with self.devices_lock:
+                if device_name not in self.devices:
+                    port = self.next_udp_port
+                    self.next_udp_port += 1
+                    self.devices[device_name] = WVMDevice(device_name, port)
+                    self.log(f"[DISCOVERY] '{device_name}' appeared — UDP port {port} assigned")
+
+                dev = self.devices[device_name]
+                dev.state     = state
+                dev.rssi      = rssi
+                dev.last_seen = time.time()
+
+        except Exception as e:
+            self.log(f"_on_message error ({msg.topic}): {e}")
+
+    # ------------------------------------------------------------------ #
+    #  Commands
+    # ------------------------------------------------------------------ #
+
+    def publish_cmd(self, device_name, cmd_str):
+        if not self.mqtt_connected or not self._client:
+            self.log(f"[!] Cannot send to '{device_name}': MQTT not connected")
+            return False
+        topic = f"wvm/{device_name}/command"
+        try:
+            result = self._client.publish(topic, cmd_str, qos=1)
+            if result.rc != mqtt.MQTT_ERR_SUCCESS:
+                self.log(f"[!] Publish error for '{device_name}': rc={result.rc}")
+                return False
+            self.log(f"[CMD → {device_name}] '{cmd_str}'")
+            return True
+        except Exception as e:
+            self.log(f"[!] Publish exception for '{device_name}': {e}")
+            return False
+
+    def send_start(self, device_name):
+        with self.devices_lock:
+            dev = self.devices.get(device_name)
+        if not dev:
+            self.log(f"[!] send_start: device '{device_name}' not found")
+            return
+
+        if dev.is_streaming:
+            self.log(f"[{device_name}] Already streaming — stopping first")
+            dev.stop_streaming()
+
+        ok, msg = dev.start_streaming()
+        if ok:
+            self.log(f"[{device_name}] {msg}")
+            self.publish_cmd(device_name, f"START {self.local_ip}:{dev.udp_port}")
+        else:
+            self.log(f"[!] [{device_name}] UDP bind failed: {msg}")
+
+    def send_stop(self, device_name):
+        with self.devices_lock:
+            dev = self.devices.get(device_name)
+        if not dev:
+            self.log(f"[!] send_stop: device '{device_name}' not found")
+            return
+
+        dev.stop_streaming()
+        self.publish_cmd(device_name, "STOP")
+        self.log(f"[{device_name}] Stopped streaming.")
+
+    def send_axis(self, device_name, axis):
+        with self.devices_lock:
+            dev = self.devices.get(device_name)
+        if dev:
+            dev.selected_axis = axis
+        self.publish_cmd(device_name, f"SET_AXIS {axis}")
+
+    def send_range(self, device_name, scale):
+        with self.devices_lock:
+            dev = self.devices.get(device_name)
+        if dev:
+            dev.selected_range = scale
+        self.publish_cmd(device_name, f"SET_FS {scale}")
+
+    def send_self_test(self, device_name):
+        self.publish_cmd(device_name, "SELF_TEST")
+
+    def send_calibrate(self, device_name):
+        self.publish_cmd(device_name, "CALIBRATE")
+
+    def send_ota(self, device_name, url):
+        self.publish_cmd(device_name, f"OTA {url}")
+
+    # ------------------------------------------------------------------ #
+    #  Background loops
+    # ------------------------------------------------------------------ #
+
+    def _metrics_loop(self):
+        while self._running:
+            with self.devices_lock:
+                devs = list(self.devices.values())
+            for dev in devs:
+                try:
+                    dev.update_periodic_metrics()
+                except Exception:
+                    pass
+            time.sleep(1.0)
+
+    def _stale_device_loop(self):
+        """Periodically prune devices that have not reported status recently."""
+        while self._running:
+            time.sleep(self.STALE_CHECK_INTERVAL_SEC)
+            removed = []
+            with self.devices_lock:
+                for name, dev in list(self.devices.items()):
+                    if dev.is_stale:
+                        try:
+                            dev.stop_streaming()
+                        except Exception:
+                            pass
+                        del self.devices[name]
+                        removed.append(name)
+            for name in removed:
+                self.log(f"[STALE] '{name}' removed (no status for {WVMDevice.STALE_TIMEOUT_SEC}s)")

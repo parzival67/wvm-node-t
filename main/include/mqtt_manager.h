@@ -1,0 +1,9 @@
+#ifndef MQTT_MANAGER_H
+#define MQTT_MANAGER_H
+
+#include <stdbool.h>
+
+void mqtt_manager_init(void);
+void mqtt_manager_publish_status(const char *state, int rssi);
+
+#endif // MQTT_MANAGER_H
