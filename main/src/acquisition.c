@@ -87,6 +87,8 @@ void acquisition_init(void) {
     };
     ESP_ERROR_CHECK(spi_bus_add_device(SPI2_HOST, &devcfg, &iis3dwb_spi));
 
+    platform_spi_init();
+
     dev_ctx.read_reg = platform_read;
     dev_ctx.write_reg = platform_write;
     dev_ctx.handle = &iis3dwb_spi;

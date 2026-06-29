@@ -1,8 +1,20 @@
 #include <string.h>
 #include "driver/spi_master.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "iis3dwb_reg.h"
+#include "iis3dwb_port.h"
 
 extern spi_device_handle_t iis3dwb_spi;
+
+static SemaphoreHandle_t spi_mutex = NULL;
+
+void platform_spi_init(void)
+{
+    if (spi_mutex == NULL) {
+        spi_mutex = xSemaphoreCreateMutex();
+    }
+}
 
 // Pre-allocated DMA buffers for high-speed reads
 #define SPI_BUFFER_SIZE 4096
@@ -17,6 +29,15 @@ int32_t platform_write(void *handle, uint8_t reg,
 {
     if (len > SPI_BUFFER_SIZE - 1) return -1;
 
+    if (spi_mutex == NULL) {
+        spi_mutex = xSemaphoreCreateMutex();
+    }
+    if (spi_mutex != NULL) {
+        if (xSemaphoreTake(spi_mutex, portMAX_DELAY) != pdTRUE) {
+            return -1;
+        }
+    }
+
     uint8_t *tx = spi_tx_buf;
     tx[0] = reg & 0x7F;  // Write command
     memcpy(&tx[1], bufp, len);
@@ -28,6 +49,10 @@ int32_t platform_write(void *handle, uint8_t reg,
     };
 
     esp_err_t ret = spi_device_transmit(iis3dwb_spi, &t);
+
+    if (spi_mutex != NULL) {
+        xSemaphoreGive(spi_mutex);
+    }
     return (ret == ESP_OK) ? 0 : -1;
 }
 
@@ -38,6 +63,15 @@ int32_t platform_read(void *handle, uint8_t reg,
                       uint8_t *bufp, uint16_t len)
 {
     if (len > SPI_BUFFER_SIZE - 1) return -1;
+
+    if (spi_mutex == NULL) {
+        spi_mutex = xSemaphoreCreateMutex();
+    }
+    if (spi_mutex != NULL) {
+        if (xSemaphoreTake(spi_mutex, portMAX_DELAY) != pdTRUE) {
+            return -1;
+        }
+    }
 
     uint8_t *tx = spi_tx_buf;
     uint8_t *rx = spi_rx_buf;
@@ -52,8 +86,17 @@ int32_t platform_read(void *handle, uint8_t reg,
     };
 
     esp_err_t ret = spi_device_transmit(iis3dwb_spi, &t);
-    if (ret != ESP_OK) return -1;
+    if (ret != ESP_OK) {
+        if (spi_mutex != NULL) {
+            xSemaphoreGive(spi_mutex);
+        }
+        return -1;
+    }
 
     memcpy(bufp, &rx[1], len);
+
+    if (spi_mutex != NULL) {
+        xSemaphoreGive(spi_mutex);
+    }
     return 0;
 }
