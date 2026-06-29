@@ -77,6 +77,59 @@ def _cb_copy_logs(sender, app_data):
         _service.copy_logs()
 
 
+def _cb_refresh_fleet(sender, app_data):
+    """Force-evict stale devices and rebuild the fleet table immediately."""
+    global _known_devices
+    if not _service:
+        return
+
+    _service.log("[REFRESH] Manual fleet refresh triggered.")
+
+    # 1. Stop streaming on any device that is stale right now
+    removed = []
+    with _service.devices_lock:
+        for name, dev in list(_service.devices.items()):
+            if dev.is_stale:
+                try:
+                    dev.stop_streaming()
+                except Exception:
+                    pass
+                del _service.devices[name]
+                removed.append(name)
+
+    for name in removed:
+        _service.log(f"[REFRESH] Evicted stale device '{name}'")
+
+    # 2. Remove GUI rows for evicted devices
+    with _table_lock:
+        for name in removed:
+            try:
+                _remove_device_row(name)
+            except Exception as e:
+                _service.log(f"[REFRESH] Row removal error for {name}: {e}")
+
+        # 3. Reconcile any rows that exist in GUI but not in service (ghost rows)
+        with _service.devices_lock:
+            live = set(_service.devices.keys())
+        ghost = _known_devices - live
+        for name in ghost:
+            try:
+                _remove_device_row(name)
+            except Exception as e:
+                _service.log(f"[REFRESH] Ghost row removal error for {name}: {e}")
+
+        _known_devices = live.copy()
+
+    # 4. Flash the button label briefly as visual confirmation
+    if dpg.does_item_exist("btn_refresh_fleet"):
+        dpg.configure_item("btn_refresh_fleet", label="REFRESHED")
+        threading.Timer(
+            1.0,
+            lambda: dpg.configure_item("btn_refresh_fleet", label="REFRESH")
+            if dpg.does_item_exist("btn_refresh_fleet") else None
+        ).start()
+
+
 # Per-device callbacks keyed by device name.
 # Populated in _create_device_row(); no lambda closures.
 _start_callbacks  = {}
@@ -246,7 +299,25 @@ def update_ui(service):
             except Exception as e:
                 service.log(f"[GUI] Error removing row for {name}: {e}")
 
+        # Ghost-row guard: any tag in _known_devices whose row widget no longer exists
+        dangling = {n for n in _known_devices if not dpg.does_item_exist(f"row_{n}")}
+        for name in dangling:
+            _remove_device_callbacks(name)
+
+        _known_devices = (current | _known_devices) - dangling
         _known_devices = current.copy()
+
+    # 2b — Live device count label
+    n_dev = len(current)
+    n_stream = sum(
+        1 for n in current
+        if hasattr(service.devices.get(n), "is_streaming") and service.devices[n].is_streaming
+    )
+    if dpg.does_item_exist("lbl_device_count"):
+        dpg.set_value(
+            "lbl_device_count",
+            f"{n_dev} device{'s' if n_dev != 1 else ''}  |  {n_stream} streaming"
+        )
 
     # 3 — Update metrics cells in place
     with service.devices_lock:
@@ -256,10 +327,23 @@ def update_ui(service):
         if not dpg.does_item_exist(f"row_{name}"):
             continue
         try:
-            # State
-            dpg.set_value(f"state_{name}", dev.state)
-            color = (100, 255, 100) if dev.state == "STREAMING" else (251, 191, 36)
-            dpg.configure_item(f"state_{name}", color=color)
+            import time as _time
+            age_sec = int(_time.time() - dev.last_seen)
+
+            # State — colour-coded; orange-red if going stale
+            state_txt = dev.state
+            if age_sec > 15:
+                state_txt = f"{dev.state}  [{age_sec}s]"
+            dpg.set_value(f"state_{name}", state_txt)
+
+            if age_sec > 20:
+                state_color = (200, 100, 50)   # amber-red: nearly stale
+            elif dev.state == "STREAMING":
+                state_color = (80, 210, 110)   # green
+            else:
+                state_color = (220, 175, 60)   # amber: idle/unknown
+
+            dpg.configure_item(f"state_{name}", color=state_color)
 
             # Signal
             dpg.set_value(f"rssi_{name}", f"{dev.rssi} dBm")
@@ -274,10 +358,10 @@ def update_ui(service):
 
             loss_label = f"{dev.lost_packets} ({dev.loss_pct:.1f}%)"
             dpg.set_value(f"loss_{name}", loss_label)
-            loss_color = (239, 68, 68) if dev.lost_packets > 0 else (240, 240, 240)
+            loss_color = (220, 70, 70) if dev.lost_packets > 0 else (160, 160, 160)
             dpg.configure_item(f"loss_{name}", color=loss_color)
 
-            # Highlight streaming row subtly
+            # Enable/disable START and STOP based on streaming state
             if dev.is_streaming:
                 dpg.configure_item(f"btn_start_{name}", enabled=False)
                 dpg.configure_item(f"btn_stop_{name}",  enabled=True)
@@ -426,10 +510,18 @@ def build_gui(service):
         dpg.add_separator()
         dpg.add_spacer(height=3)
 
-        # FLEET TABLE PANEL
-        dpg.add_text("ACTIVE WVM FLEET", color=(100, 200, 255))
-        if _font_bold:
-            dpg.bind_item_font(dpg.last_item(), _font_bold)
+        # FLEET TABLE PANEL — header row with title + refresh button
+        with dpg.group(horizontal=True):
+            dpg.add_text("ACTIVE WVM FLEET", color=(100, 200, 255))
+            if _font_bold:
+                dpg.bind_item_font(dpg.last_item(), _font_bold)
+            dpg.add_spacer(width=10)
+            dpg.add_button(
+                label="REFRESH", tag="btn_refresh_fleet",
+                callback=_cb_refresh_fleet, width=80,
+            )
+            dpg.add_spacer(width=8)
+            dpg.add_text("", tag="lbl_device_count", color=(110, 110, 120))
 
         with dpg.child_window(height=-200, border=True):
             with dpg.table(
