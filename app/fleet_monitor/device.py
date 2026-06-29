@@ -10,6 +10,8 @@ class WVMDevice:
     def __init__(self, name, udp_port):
         self.name = name
         self.udp_port = udp_port
+        self.ip_address = "—"
+        self.ota_progress = 0
 
         # Live state
         self.state = "UNKNOWN"
@@ -143,7 +145,7 @@ class WVMDevice:
             if sock is None:
                 break
             try:
-                data, _ = sock.recvfrom(2200)
+                data, addr = sock.recvfrom(2200)
             except socket.timeout:
                 continue  # Allow checking _streaming_active
             except OSError:
@@ -158,6 +160,9 @@ class WVMDevice:
                 seq = unpacked[0]
                 count = unpacked[1025]
                 timestamp_us = unpacked[1026]
+
+                if addr and len(addr) > 0:
+                    self.ip_address = addr[0]
 
                 with self.metrics_lock:
                     if self.last_seq is not None:

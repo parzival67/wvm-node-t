@@ -56,10 +56,28 @@ void mqtt_manager_publish_status(const char *state, int rssi) {
     if (!mqtt_connected || mqtt_client == NULL) {
         return;
     }
-    char json_payload[128];
-    snprintf(json_payload, sizeof(json_payload), "{\"state\":\"%s\",\"rssi\":%d}", state, rssi);
+    char ip_str[32] = "0.0.0.0";
+    wifi_manager_get_ip_str(ip_str, sizeof(ip_str));
+
+    char json_payload[160];
+    snprintf(json_payload, sizeof(json_payload), "{\"state\":\"%s\",\"rssi\":%d,\"ip\":\"%s\"}", state, rssi, ip_str);
     esp_mqtt_client_publish(mqtt_client, topic_status, json_payload, 0, 1, 0);
     ESP_LOGD(TAG, "Published status: %s", json_payload);
+}
+
+void mqtt_manager_publish_ota_status(const char *state, int progress) {
+    if (!mqtt_connected || mqtt_client == NULL) {
+        return;
+    }
+    char ip_str[32] = "0.0.0.0";
+    wifi_manager_get_ip_str(ip_str, sizeof(ip_str));
+
+    char json_payload[192];
+    snprintf(json_payload, sizeof(json_payload), 
+             "{\"state\":\"%s\",\"rssi\":%d,\"ip\":\"%s\",\"progress\":%d}", 
+             state, wifi_manager_get_rssi(), ip_str, progress);
+    esp_mqtt_client_publish(mqtt_client, topic_status, json_payload, 0, 1, 0);
+    ESP_LOGD(TAG, "Published OTA status: %s", json_payload);
 }
 
 static void mqtt_status_task(void *pvParameters) {

@@ -11,6 +11,7 @@ DEFAULT_BASE_UDP    = 12345
 _service = None          # Global ref set in build_gui
 _font_bold = None
 _known_devices = set()   # Last rendered device set for dirty-check
+_known_devices_ota = set()
 _table_lock = threading.Lock()
 
 
@@ -184,8 +185,132 @@ def _remove_device_callbacks(name):
 #  Fleet table helpers
 # ------------------------------------------------------------------ #
 
+# ------------------------------------------------------------------ #
+#  OTA Table & callback helpers
+# ------------------------------------------------------------------ #
+
+def _cb_browse_bin(sender, app_data):
+    import tkinter as tk
+    from tkinter import filedialog
+    try:
+        root = tk.Tk()
+        root.withdraw()
+        filepath = filedialog.askopenfilename(
+            title="Select Firmware Binary",
+            filetypes=[("Binary files", "*.bin"), ("All files", "*.*")]
+        )
+        root.destroy()
+        if filepath:
+            dpg.set_value("txt_ota_bin_path", filepath)
+    except Exception as e:
+        if _service:
+            _service.log(f"[GUI] Browse error: {e}")
+
+def _cb_update_server_port(sender, app_data):
+    if _service:
+        _service.ota_server_port = int(dpg.get_value("txt_ota_server_port"))
+
+def _cb_ota_select_all(sender, app_data):
+    global _known_devices_ota
+    for name in _known_devices_ota:
+        chk_tag = f"chk_ota_{name}"
+        if dpg.does_item_exist(chk_tag):
+            dpg.set_value(chk_tag, True)
+
+def _cb_ota_clear_all(sender, app_data):
+    global _known_devices_ota
+    for name in _known_devices_ota:
+        chk_tag = f"chk_ota_{name}"
+        if dpg.does_item_exist(chk_tag):
+            dpg.set_value(chk_tag, False)
+
+def _cb_start_ota_updates(sender, app_data):
+    if not _service:
+        return
+
+    bin_path = dpg.get_value("txt_ota_bin_path").strip()
+    if not bin_path:
+        _service.log("[!] OTA Error: Please select a firmware binary file first.")
+        return
+    if not os.path.exists(bin_path):
+        _service.log(f"[!] OTA Error: Selected file does not exist: {bin_path}")
+        return
+
+    directory = os.path.dirname(bin_path)
+    filename = os.path.basename(bin_path)
+
+    if not _service.start_ota_server(directory):
+        return
+
+    ota_url = f"http://{_service.local_ip}:{_service.ota_server_port}/{filename}"
+    
+    targets = []
+    global _known_devices_ota
+    for name in _known_devices_ota:
+        chk_tag = f"chk_ota_{name}"
+        if dpg.does_item_exist(chk_tag) and dpg.get_value(chk_tag):
+            targets.append(name)
+
+    if not targets:
+        _service.log("[!] OTA Error: No devices selected for update.")
+        return
+
+    _service.log(f"Initiating OTA update for devices: {', '.join(targets)}")
+
+    def push_ota_thread():
+        threads = []
+        for name in targets:
+            t = threading.Thread(target=_run_device_ota, args=(name, ota_url), name=f"ota_worker_{name}")
+            t.start()
+            threads.append(t)
+        for t in threads:
+            t.join()
+        
+        time.sleep(2.0)
+        _service.log("OTA commands sent. Broadcasting STATUS refresh request...")
+        for name in list(_service.devices.keys()):
+            _service.publish_cmd(name, "STATUS")
+
+    threading.Thread(target=push_ota_thread, daemon=True, name="OtaPusherMain").start()
+
+def _run_device_ota(device_name, ota_url):
+    dev = _service.devices.get(device_name)
+    if not dev:
+        return
+
+    if dev.is_streaming:
+        _service.log(f"[OTA → {device_name}] Device is streaming. Sending STOP...")
+        _service.send_stop(device_name)
+        for _ in range(10):
+            time.sleep(0.5)
+            if not dev.is_streaming:
+                break
+    
+    _service.log(f"[OTA → {device_name}] Sending OTA command with URL: {ota_url}")
+    _service.send_ota(device_name, ota_url)
+
+def _create_ota_row(name):
+    with dpg.table_row(parent="ota_table", tag=f"ota_row_{name}"):
+        dpg.add_checkbox(default_value=False, tag=f"chk_ota_{name}")
+        dpg.add_text(name, color=(100, 200, 255))
+        dpg.add_text("—",       tag=f"ota_ip_{name}")
+        dpg.add_text("UNKNOWN", tag=f"ota_state_{name}", color=(251, 191, 36))
+        dpg.add_progress_bar(tag=f"ota_progress_{name}", default_value=0.0, overlay="0%", width=-1)
+
+def _remove_ota_row(name):
+    tags = [
+        f"ota_row_{name}", f"chk_ota_{name}", f"ota_ip_{name}", f"ota_state_{name}", f"ota_progress_{name}"
+    ]
+    for tag in tags:
+        try:
+            if dpg.does_item_exist(tag):
+                dpg.delete_item(tag)
+        except Exception:
+            pass
+
 def _rebuild_table_columns():
     dpg.add_table_column(parent="fleet_table", label="Device Name",   width_fixed=True,  init_width_or_weight=160)
+    dpg.add_table_column(parent="fleet_table", label="IP Address",    width_fixed=True,  init_width_or_weight=130)
     dpg.add_table_column(parent="fleet_table", label="State",         width_fixed=True,  init_width_or_weight=90)
     dpg.add_table_column(parent="fleet_table", label="RSSI",          width_fixed=True,  init_width_or_weight=80)
     dpg.add_table_column(parent="fleet_table", label="UDP Port",      width_fixed=True,  init_width_or_weight=80)
@@ -203,6 +328,7 @@ def _create_device_row(name):
 
     with dpg.table_row(parent="fleet_table", tag=f"row_{name}"):
         dpg.add_text(name, color=(100, 200, 255))
+        dpg.add_text("—",       tag=f"ip_{name}")
 
         dpg.add_text("UNKNOWN", tag=f"state_{name}", color=(251, 191, 36))
         dpg.add_text("—",       tag=f"rssi_{name}")
@@ -245,6 +371,7 @@ def _remove_device_row(name):
     """Remove the row and all tagged items for a device."""
     tags = [
         f"row_{name}",
+        f"ip_{name}",
         f"state_{name}", f"rssi_{name}", f"port_{name}",
         f"rate_{name}", f"tput_{name}", f"loss_{name}", f"jitter_{name}",
         f"axis_{name}", f"range_{name}",
@@ -264,7 +391,7 @@ def _remove_device_row(name):
 # ------------------------------------------------------------------ #
 
 def update_ui(service):
-    global _known_devices
+    global _known_devices, _known_devices_ota
 
     # 1 — MQTT status badge
     if service.mqtt_connected:
@@ -284,7 +411,7 @@ def update_ui(service):
         current = set(service.devices.keys())
 
     with _table_lock:
-        # Add rows for newly discovered devices
+        # Add rows for newly discovered devices in fleet table
         for name in current - _known_devices:
             if dpg.does_item_exist("fleet_table"):
                 try:
@@ -292,7 +419,7 @@ def update_ui(service):
                 except Exception as e:
                     service.log(f"[GUI] Error adding row for {name}: {e}")
 
-        # Remove rows for stale/removed devices
+        # Remove rows for stale/removed devices in fleet table
         for name in _known_devices - current:
             try:
                 _remove_device_row(name)
@@ -306,6 +433,24 @@ def update_ui(service):
 
         _known_devices = (current | _known_devices) - dangling
         _known_devices = current.copy()
+
+        # Sync device rows in OTA table
+        for name in current - _known_devices_ota:
+            if dpg.does_item_exist("ota_table"):
+                try:
+                    _create_ota_row(name)
+                except Exception as e:
+                    service.log(f"[GUI] Error adding OTA row for {name}: {e}")
+
+        for name in _known_devices_ota - current:
+            try:
+                _remove_ota_row(name)
+            except Exception as e:
+                service.log(f"[GUI] Error removing OTA row for {name}: {e}")
+
+        dangling_ota = {n for n in _known_devices_ota if not dpg.does_item_exist(f"ota_row_{n}")}
+        _known_devices_ota = (current | _known_devices_ota) - dangling_ota
+        _known_devices_ota = current.copy()
 
     # 2b — Live device count label
     n_dev = len(current)
@@ -329,6 +474,9 @@ def update_ui(service):
         try:
             import time as _time
             age_sec = int(_time.time() - dev.last_seen)
+
+            # IP Address
+            dpg.set_value(f"ip_{name}", dev.ip_address)
 
             # State — colour-coded; orange-red if going stale
             state_txt = dev.state
@@ -369,6 +517,24 @@ def update_ui(service):
                 dpg.configure_item(f"btn_start_{name}", enabled=True)
                 dpg.configure_item(f"btn_stop_{name}",  enabled=False)
 
+            # Update OTA table cells
+            if dpg.does_item_exist(f"ota_row_{name}"):
+                dpg.set_value(f"ota_ip_{name}", dev.ip_address)
+                dpg.set_value(f"ota_state_{name}", dev.state)
+                
+                if dev.state == "OTA_UPDATING":
+                    dpg.configure_item(f"ota_state_{name}", color=(96, 165, 250))
+                elif dev.state == "OTA_DONE":
+                    dpg.configure_item(f"ota_state_{name}", color=(34, 197, 94))
+                elif dev.state == "OTA_FAILED":
+                    dpg.configure_item(f"ota_state_{name}", color=(239, 68, 68))
+                else:
+                    dpg.configure_item(f"ota_state_{name}", color=(220, 175, 60))
+
+                val = dev.ota_progress / 100.0
+                dpg.set_value(f"ota_progress_{name}", val)
+                dpg.configure_item(f"ota_progress_{name}", overlay=f"{dev.ota_progress}%")
+
         except Exception:
             pass  # Row may be mid-rebuild; skip silently
 
@@ -395,9 +561,9 @@ def build_gui(service):
     try:
         reg = dpg.add_font_registry()
         if os.path.exists(font_reg_path):
-            dpg.bind_font(dpg.add_font(font_reg_path, 14, parent=reg))
+            dpg.bind_font(dpg.add_font(font_reg_path, 16, parent=reg))
         if os.path.exists(font_bold_path):
-            _font_bold = dpg.add_font(font_bold_path, 15, parent=reg)
+            _font_bold = dpg.add_font(font_bold_path, 18, parent=reg)
     except Exception as e:
         print(f"[FONT] {e}")
 
@@ -510,29 +676,83 @@ def build_gui(service):
         dpg.add_separator()
         dpg.add_spacer(height=3)
 
-        # FLEET TABLE PANEL — header row with title + refresh button
-        with dpg.group(horizontal=True):
-            dpg.add_text("ACTIVE WVM FLEET", color=(100, 200, 255))
-            if _font_bold:
-                dpg.bind_item_font(dpg.last_item(), _font_bold)
-            dpg.add_spacer(width=10)
-            dpg.add_button(
-                label="REFRESH", tag="btn_refresh_fleet",
-                callback=_cb_refresh_fleet, width=80,
-            )
-            dpg.add_spacer(width=8)
-            dpg.add_text("", tag="lbl_device_count", color=(110, 110, 120))
+        # Tab Bar containing Fleet Monitor and OTA updates
+        with dpg.tab_bar(tag="main_tabs"):
+            with dpg.tab(label="Fleet Monitor", tag="tab_monitor"):
+                # FLEET TABLE PANEL — header row with title + refresh button
+                with dpg.group(horizontal=True):
+                    dpg.add_text("ACTIVE WVM FLEET", color=(100, 200, 255))
+                    if _font_bold:
+                        dpg.bind_item_font(dpg.last_item(), _font_bold)
+                    dpg.add_spacer(width=10)
+                    dpg.add_button(
+                        label="REFRESH", tag="btn_refresh_fleet",
+                        callback=_cb_refresh_fleet, width=80,
+                    )
+                    dpg.add_spacer(width=8)
+                    dpg.add_text("", tag="lbl_device_count", color=(110, 110, 120))
 
-        with dpg.child_window(height=-200, border=True):
-            with dpg.table(
-                tag="fleet_table",
-                header_row=True,
-                borders_innerH=True, borders_outerH=True,
-                borders_innerV=True, borders_outerV=True,
-                resizable=True,
-                policy=dpg.mvTable_SizingFixedFit,
-            ):
-                _rebuild_table_columns()
+                with dpg.child_window(height=-200, border=True):
+                    with dpg.table(
+                        tag="fleet_table",
+                        header_row=True,
+                        borders_innerH=True, borders_outerH=True,
+                        borders_innerV=True, borders_outerV=True,
+                        resizable=True,
+                        policy=dpg.mvTable_SizingFixedFit,
+                    ):
+                        _rebuild_table_columns()
+
+            with dpg.tab(label="OTA Updates", tag="tab_ota"):
+                with dpg.group(horizontal=True):
+                    # LEFT PANEL: Configuration
+                    with dpg.child_window(width=360, height=-200, border=True):
+                        dpg.add_text("OTA UPDATE CONFIGURATION", color=(100, 200, 255))
+                        if _font_bold:
+                            dpg.bind_item_font(dpg.last_item(), _font_bold)
+                        dpg.add_spacer(height=8)
+                        
+                        dpg.add_text("Firmware Binary File:", color=(160, 160, 160))
+                        with dpg.group(horizontal=True):
+                            dpg.add_input_text(tag="txt_ota_bin_path", width=250)
+                            dpg.add_button(label="Browse", callback=_cb_browse_bin, width=70)
+                        
+                        dpg.add_spacer(height=12)
+                        dpg.add_text("HTTP Server Port:", color=(160, 160, 160))
+                        dpg.add_input_int(default_value=8082, tag="txt_ota_server_port", step=0, width=100, callback=_cb_update_server_port)
+                        
+                        dpg.add_spacer(height=24)
+                        dpg.add_button(
+                            label="START OTA UPDATE", tag="btn_start_ota",
+                            callback=_cb_start_ota_updates, width=-1, height=45
+                        )
+                        if dpg.does_item_exist("green_btn_theme"):
+                            dpg.bind_item_theme("btn_start_ota", "green_btn_theme")
+                    
+                    # RIGHT PANEL: Target selection and progress
+                    with dpg.child_window(width=-1, height=-200, border=True):
+                        with dpg.group(horizontal=True):
+                            dpg.add_text("SELECT DEVICES FOR UPDATE", color=(100, 200, 255))
+                            if _font_bold:
+                                dpg.bind_item_font(dpg.last_item(), _font_bold)
+                            dpg.add_spacer(width=20)
+                            dpg.add_button(label="SELECT ALL", callback=_cb_ota_select_all, width=90)
+                            dpg.add_button(label="CLEAR ALL", callback=_cb_ota_clear_all, width=90)
+
+                        dpg.add_spacer(height=8)
+                        with dpg.table(
+                            tag="ota_table",
+                            header_row=True,
+                            borders_innerH=True, borders_outerH=True,
+                            borders_innerV=True, borders_outerV=True,
+                            resizable=True,
+                            policy=dpg.mvTable_SizingFixedFit,
+                        ):
+                            dpg.add_table_column(parent="ota_table", label="Update?",       width_fixed=True,  init_width_or_weight=65)
+                            dpg.add_table_column(parent="ota_table", label="Device Name",   width_fixed=True,  init_width_or_weight=160)
+                            dpg.add_table_column(parent="ota_table", label="IP Address",    width_fixed=True,  init_width_or_weight=130)
+                            dpg.add_table_column(parent="ota_table", label="State",         width_fixed=True,  init_width_or_weight=90)
+                            dpg.add_table_column(parent="ota_table", label="OTA Progress",  width_stretch=True, init_width_or_weight=0)
 
         dpg.add_spacer(height=4)
 

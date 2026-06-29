@@ -145,3 +145,24 @@ int wifi_manager_get_rssi(void) {
 void wifi_manager_set_power_save(bool enable) {
     esp_wifi_set_ps(enable ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE);
 }
+
+esp_err_t wifi_manager_get_ip_str(char *ip_str, size_t max_len) {
+    if (!wifi_connected || sta_netif == NULL) {
+        if (max_len > 0) {
+            strncpy(ip_str, "0.0.0.0", max_len - 1);
+            ip_str[max_len - 1] = '\0';
+        }
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_netif_ip_info_t ip_info;
+    esp_err_t err = esp_netif_get_ip_info(sta_netif, &ip_info);
+    if (err == ESP_OK) {
+        esp_ip4addr_ntoa(&ip_info.ip, ip_str, max_len);
+    } else {
+        if (max_len > 0) {
+            strncpy(ip_str, "0.0.0.0", max_len - 1);
+            ip_str[max_len - 1] = '\0';
+        }
+    }
+    return err;
+}

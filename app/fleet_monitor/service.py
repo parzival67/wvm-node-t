@@ -1,7 +1,9 @@
+import os
 import time
 import socket
 import json
 import threading
+from http.server import HTTPServer, SimpleHTTPRequestHandler
 import paho.mqtt.client as mqtt
 from .device import WVMDevice
 
@@ -32,6 +34,12 @@ class WVMService:
 
         # Local IP of the hotspot / bridge interface
         self.local_ip = self._detect_local_ip()
+
+        # OTA HTTP Server state
+        self.ota_server = None
+        self.ota_server_thread = None
+        self.ota_server_port = 8082
+        self.ota_directory = ""
 
     # ------------------------------------------------------------------ #
     #  Logging
@@ -107,6 +115,7 @@ class WVMService:
     def stop(self):
         self._running = False
         self._disconnect_mqtt()
+        self.stop_ota_server()
         with self.devices_lock:
             for dev in list(self.devices.values()):
                 try:
@@ -211,6 +220,8 @@ class WVMService:
 
             state = payload.get("state", "UNKNOWN")
             rssi  = payload.get("rssi", -127)
+            ip_address = payload.get("ip", "—")
+            progress = payload.get("progress", 0)
 
             with self.devices_lock:
                 if device_name not in self.devices:
@@ -222,6 +233,8 @@ class WVMService:
                 dev = self.devices[device_name]
                 dev.state     = state
                 dev.rssi      = rssi
+                dev.ip_address = ip_address
+                dev.ota_progress = progress
                 dev.last_seen = time.time()
 
         except Exception as e:
@@ -330,3 +343,51 @@ class WVMService:
                         removed.append(name)
             for name in removed:
                 self.log(f"[STALE] '{name}' removed (no status for {WVMDevice.STALE_TIMEOUT_SEC}s)")
+
+    def start_ota_server(self, directory):
+        if self.ota_server:
+            if self.ota_directory == directory:
+                return True
+            self.stop_ota_server()
+
+        self.ota_directory = directory
+        outer_service = self
+
+        class DualStackServer(HTTPServer):
+            def handle_error(self, request, client_address):
+                pass
+
+        class Handler(SimpleHTTPRequestHandler):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, directory=directory, **kwargs)
+            def log_message(self, format, *args):
+                outer_service.log(f"[OTA Server] {format % args}")
+
+        Handler.protocol_version = "HTTP/1.1"
+        Handler.outer_service = self
+
+        try:
+            self.ota_server = DualStackServer(("0.0.0.0", self.ota_server_port), Handler)
+            self.ota_server_thread = threading.Thread(
+                target=self.ota_server.serve_forever, daemon=True, name="OtaServer"
+            )
+            self.ota_server_thread.start()
+            self.log(f"[OTA Server] Started HTTP server on http://{self.local_ip}:{self.ota_server_port}/ serving {directory}")
+            return True
+        except Exception as e:
+            self.log(f"[OTA Server] Failed to start HTTP server: {e}")
+            self.ota_server = None
+            return False
+
+    def stop_ota_server(self):
+        if self.ota_server:
+            try:
+                self.ota_server.shutdown()
+                self.ota_server.server_close()
+            except Exception:
+                pass
+            self.ota_server = None
+        if self.ota_server_thread:
+            self.ota_server_thread.join(timeout=1.0)
+            self.ota_server_thread = None
+        self.log("[OTA Server] Stopped HTTP server.")

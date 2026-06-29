@@ -5,5 +5,6 @@
 
 void mqtt_manager_init(void);
 void mqtt_manager_publish_status(const char *state, int rssi);
+void mqtt_manager_publish_ota_status(const char *state, int progress);
 
 #endif // MQTT_MANAGER_H
