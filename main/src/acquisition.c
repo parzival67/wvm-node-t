@@ -22,6 +22,7 @@ static const char *TAG = "ACQUISITION";
 spi_device_handle_t iis3dwb_spi;
 static stmdev_ctx_t dev_ctx;
 static QueueHandle_t fifo_queue = NULL;
+static TaskHandle_t sensor_task_handle = NULL;
 
 static volatile bool streaming_enabled = false;
 static iis3dwb_fs_xl_t g_full_scale = IIS3DWB_4g;
@@ -47,7 +48,7 @@ static float g_cal_offset_z_mg = 0;
 #define ST_SAMPLES_AVERAGE 5
 #define CAL_SAMPLES_DISCARD 20
 #define CAL_SAMPLES_AVERAGE 50
-#define FIFO_BATCH_SIZE 512
+#define FIFO_BATCH_SIZE 256
 
 typedef struct __attribute__((packed)) {
   uint32_t seq;
@@ -125,7 +126,7 @@ void acquisition_init(void) {
     // Start background FreeRTOS tasks
     extern void sensor_task(void *pvParameters);
     extern void transmission_task(void *pvParameters);
-    xTaskCreatePinnedToCore(sensor_task, "Sensor", 8192, &dev_ctx, 5, NULL, 0);
+    xTaskCreatePinnedToCore(sensor_task, "Sensor", 8192, &dev_ctx, 5, &sensor_task_handle, 0);
     xTaskCreatePinnedToCore(transmission_task, "UDP_Tx", 12288, NULL, 4, NULL, 1);
 }
 
@@ -151,16 +152,25 @@ void acquisition_start_streaming(const char *target_ip, uint16_t target_port) {
         }
     }
 
-    // Power up sensor and configure FIFO
+    // Configure sensor ODR and batch settings first
     iis3dwb_fifo_mode_set(&dev_ctx, IIS3DWB_BYPASS_MODE);
     vTaskDelay(pdMS_TO_TICKS(5));
     iis3dwb_xl_data_rate_set(&dev_ctx, IIS3DWB_XL_ODR_26k7Hz);
     iis3dwb_fifo_xl_batch_set(&dev_ctx, IIS3DWB_XL_BATCHED_AT_26k7Hz);
-    iis3dwb_fifo_mode_set(&dev_ctx, IIS3DWB_STREAM_MODE);
-    vTaskDelay(pdMS_TO_TICKS(10));
+    vTaskDelay(pdMS_TO_TICKS(5));
 
+    // Enable streaming flags first
     g_last_activity_us = esp_timer_get_time();
     streaming_enabled = true;
+
+    // Wake up sensor_task instantly before FIFO starts filling
+    if (sensor_task_handle != NULL) {
+        xTaskNotifyGive(sensor_task_handle);
+    }
+
+    // Finally, start FIFO stream mode (sensor starts filling FIFO)
+    iis3dwb_fifo_mode_set(&dev_ctx, IIS3DWB_STREAM_MODE);
+
     ESP_LOGI(TAG, "Acquisition started, streaming raw UDP to %s:%d", target_ip, target_port);
 }
 
@@ -368,13 +378,17 @@ void sensor_task(void *pvParameters) {
     while (1) {
         if (!streaming_enabled || !wifi_manager_is_connected()) {
             accum_count = 0;
-            vTaskDelay(pdMS_TO_TICKS(200));
+            // Wait for immediate wakeup notification when streaming starts, or timeout
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(200));
             continue;
         }
 
-        // Check for FIFO overrun
+        // Check for FIFO overrun and level
         iis3dwb_fifo_status_t fifo_status;
-        iis3dwb_fifo_status_get(ctx, &fifo_status);
+        if (iis3dwb_fifo_status_get(ctx, &fifo_status) != 0) {
+            vTaskDelay(pdMS_TO_TICKS(5));
+            continue;
+        }
         uint16_t level = fifo_status.fifo_level;
 
         if (fifo_status.fifo_ovr) {
@@ -387,45 +401,47 @@ void sensor_task(void *pvParameters) {
             continue;
         }
 
-        if (level > 0) {
+        // Only read when we have a reasonable amount of data (>= 128 samples) to avoid high SPI polling overhead
+        if (level >= 128) {
             uint16_t to_read = (level > FIFO_BATCH_SIZE) ? FIFO_BATCH_SIZE : level;
-            iis3dwb_fifo_out_multi_raw_get(ctx, g_raw_fifo, to_read);
-            uint64_t t2 = esp_timer_get_time();
+            if (iis3dwb_fifo_out_multi_raw_get(ctx, g_raw_fifo, to_read) == 0) {
+                uint64_t t2 = esp_timer_get_time();
+                acq_axis_t current_axis = g_selected_axis;
 
-            acq_axis_t current_axis = g_selected_axis;
-
-            for (uint16_t i = 0; i < to_read; i++) {
-                int16_t sample = 0;
-                if (current_axis == ACQ_AXIS_X) {
-                    sample = (int16_t)(g_raw_fifo[i].data[1] << 8 | g_raw_fifo[i].data[0]);
-                } else if (current_axis == ACQ_AXIS_Y) {
-                    sample = (int16_t)(g_raw_fifo[i].data[3] << 8 | g_raw_fifo[i].data[2]);
-                } else {
-                    sample = (int16_t)(g_raw_fifo[i].data[5] << 8 | g_raw_fifo[i].data[4]);
-                }
-
-                accum_buf[accum_count++] = sample;
-
-                if (accum_count >= 1024) {
-                    fifo_packet_t *pkt = &pkt_buf[pkt_idx];
-                    pkt->seq = packet_seq++;
-                    memcpy(pkt->data, accum_buf, sizeof(pkt->data));
-                    pkt->count = 1024;
-                    pkt->timestamp_us = t2;
-                    pkt->axis = (current_axis == ACQ_AXIS_X) ? 'X' : ((current_axis == ACQ_AXIS_Y) ? 'Y' : 'Z');
-
-                    if (xQueueSend(fifo_queue, pkt, 0) != pdPASS) {
-                        // Queue full, packet dropped
+                for (uint16_t i = 0; i < to_read; i++) {
+                    int16_t sample = 0;
+                    if (current_axis == ACQ_AXIS_X) {
+                        sample = (int16_t)(g_raw_fifo[i].data[1] << 8 | g_raw_fifo[i].data[0]);
+                    } else if (current_axis == ACQ_AXIS_Y) {
+                        sample = (int16_t)(g_raw_fifo[i].data[3] << 8 | g_raw_fifo[i].data[2]);
+                    } else {
+                        sample = (int16_t)(g_raw_fifo[i].data[5] << 8 | g_raw_fifo[i].data[4]);
                     }
-                    pkt_idx ^= 1;
-                    accum_count = 0;
-                }
-            }
 
-            g_last_activity_us = t2;
+                    accum_buf[accum_count++] = sample;
+
+                    if (accum_count >= 1024) {
+                        fifo_packet_t *pkt = &pkt_buf[pkt_idx];
+                        pkt->seq = packet_seq++;
+                        memcpy(pkt->data, accum_buf, sizeof(pkt->data));
+                        pkt->count = 1024;
+                        pkt->timestamp_us = t2;
+                        pkt->axis = (current_axis == ACQ_AXIS_X) ? 'X' : ((current_axis == ACQ_AXIS_Y) ? 'Y' : 'Z');
+
+                        if (xQueueSend(fifo_queue, pkt, 0) != pdPASS) {
+                            // Queue full, packet dropped
+                        }
+                        pkt_idx ^= 1;
+                        accum_count = 0;
+                    }
+                }
+
+                g_last_activity_us = t2;
+            }
             taskYIELD();
         } else {
-            vTaskDelay(1);
+            // Sleep for 5ms to wait for more data to accumulate
+            vTaskDelay(pdMS_TO_TICKS(5));
         }
     }
 }
