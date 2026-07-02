@@ -968,7 +968,7 @@ def axis_to_pixel(val, amin, amax, log):
 # GUI SETUP
 # ===============================================
 dpg.create_context()
-dpg.create_viewport(title="Wireless Vibration Monitor v0.4", width=1600, height=920, resizable=True)
+dpg.create_viewport(title="Wireless Vibration Monitor v0.5", width=1600, height=920, resizable=True)
 
 font_regular_path = resource_path(os.path.join("fonts", "JetBrainsMono-Regular.ttf"))
 font_bold_path = resource_path(os.path.join("fonts", "JetBrainsMono-Bold.ttf"))
