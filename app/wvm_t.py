@@ -301,34 +301,6 @@ def stop_streaming():
         pass
     update_status("Stopped", (255, 150, 100))
 
-def run_self_test():
-    update_status("Running self-test...", (255, 180, 100))
-    def worker():
-        resp = send_command("SELF_TEST")
-        if "PASS" in resp:
-            update_status("✓ Self-Test: PASS", (100, 255, 100))
-        elif "FAIL" in resp:
-            update_status("✗ Self-Test: FAIL", (255, 100, 100))
-        elif resp == "":
-            update_status("✗ Self-Test: Timeout/No Response", (255, 100, 100))
-        else:
-            update_status(f"Self-Test: {resp}", (255, 200, 100))
-    threading.Thread(target=worker, daemon=True).start()
-
-def run_calibration():
-    update_status("Calibrating... Keep device still!", (255, 180, 100))
-    def worker():
-        resp = send_command("CALIBRATE")
-        if "OK" in resp or "success" in resp.lower() or "calibration: ok" in resp.lower():
-            update_status("✓ Calibration: OK", (100, 255, 100))
-        elif "FAIL" in resp or "fail" in resp.lower():
-            update_status("✗ Calibration: FAIL", (255, 100, 100))
-        elif resp == "":
-            update_status("✗ Calibration: Timeout/No Response", (255, 100, 100))
-        else:
-            update_status(f"Calibration: {resp}", (255, 200, 100))
-    threading.Thread(target=worker, daemon=True).start()
-
 # ===============================================
 # CONNECTION MONITOR
 # ===============================================
@@ -1121,10 +1093,6 @@ with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
                 dpg.add_text("LOST PKTS:", color=(255,255,255))
                 dpg.bind_item_font(dpg.last_item(), font_bold)
                 dpg.add_text(default_value="0", color=(255,100,100), tag="lost_packets_txt")
-            
-            with dpg.group(horizontal=True):
-                dpg.add_button(label="SELF TEST", width=130, callback=run_self_test)
-                dpg.add_button(label="CALIBRATE", width=130, callback=run_calibration)
             
             dpg.add_spacer(height=2)
             dpg.add_separator()
