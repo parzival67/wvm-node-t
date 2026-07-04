@@ -11,6 +11,7 @@ Detailed technical documentation has been migrated to the `docs/` folder:
 - [FreeRTOS & Dual-Core Architecture](file:///d:/docs/PROJECTS/WVM/firmware/wvm-node-t/docs/rtos_concepts.md): Technical breakdown of core pinning, task priorities, queues, mutexes, and power management modes.
 - [Subsystem Technical Details](file:///d:/docs/PROJECTS/WVM/firmware/wvm-node-t/docs/subsystems_detail.md): Code walk-throughs of system boot, WiFi, MQTT, command dispatching, acquisition loops, power management, scheduling, and OTA mechanisms.
 - [Hardware Integration & Sensor Calibration](file:///d:/docs/PROJECTS/WVM/firmware/wvm-node-t/docs/hardware_integration.md): Details on the SPI protocol, DMA memory, self-test limits, and gravity-offset calibration equations.
+- [Concepts Knowledge Base](file:///d:/docs/PROJECTS/WVM/firmware/wvm-node-t/docs/knowledge_base.md): Beginner-friendly reference guide explaining core embedded, RTOS, networking, sensor, and power concepts.
 
 ---
 
