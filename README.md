@@ -116,7 +116,7 @@ The following NVS keys are defined in the `sys_cfg` namespace:
 
 ### 3.2 Modifying Configuration Remotely
 You can change parameters on the fly by publishing to the configuration topic:
-$$\text{Topic: } wvm/\langle\text{machine\_id}\rangle/\text{config}$$
+> **Topic**: `wvm/<machine_id>/config`
 
 - **JSON Format**:
   ```json
@@ -140,7 +140,7 @@ $$\text{Topic: } wvm/\langle\text{machine\_id}\rangle/\text{config}$$
 ## 4. Operation Commands Reference
 
 Send text payloads to the command topic to control the node:
-$$\text{Topic: } wvm/\langle\text{machine\_id}\rangle/\text{command}$$
+> **Topic**: `wvm/<machine_id>/command`
 
 - **`START [IP:PORT]`**: Starts accelerometer data acquisition and raw UDP streaming. You can optionally override the target endpoint by sending `START 192.168.1.120:9999`.
 - **`STOP`**: Stops streaming and returns the node to the low-power `IDLE` state.

@@ -61,7 +61,7 @@ graph TD
     Avg1 --> EnableST[Enable Positive Self-Test Stimulation]
     EnableST --> Stable2[Discard 10 samples]
     Stable2 --> Avg2[Average 5 samples -> Stimulated]
-    Avg2 --> CompDiff[Compute Delta = |Stimulated - Baseline|]
+    Avg2 --> CompDiff["Compute Delta = abs(Stimulated - Baseline)"]
     CompDiff --> CheckLimits["Is Delta between 800 and 3200 mg?"]
     CheckLimits -- Yes --> Pass[Result: PASS]
     CheckLimits -- No --> Fail[Result: FAIL]

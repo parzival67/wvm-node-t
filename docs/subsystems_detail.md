@@ -49,7 +49,7 @@ typedef struct {
 
 ### 2.3 Operations
 - **`nvs_config_load_defaults()`**: Fills `g_device_config` with settings defined in [config_defaults.h](file:///d:/docs/PROJECTS/WVM/firmware/wvm-node-t/components/app_core/include/config_defaults.h). It automatically generates a unique `machine_id` by reading the factory-programmed MAC address of the WiFi STA interface and formatting it as:
-  $$\text{machine\_id} = \text{"WVM\_NODE\_[MAC\_HEX\_STRING]"}$$
+  > **Format**: `WVM_NODE_[MAC_HEX_STRING]`
 - **`nvs_config_load()`**: Opens the `sys_cfg` partition in read-only mode and retrieves any modified values, overlaying them onto the defaults.
 - **`nvs_config_save(device_config_t *cfg)`**: Saves a modified configuration structure to NVS, committing changes immediately.
 
