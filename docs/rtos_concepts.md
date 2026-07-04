@@ -8,17 +8,13 @@ The WVM Node Firmware is built on top of ESP-IDF's FreeRTOS implementation, util
 
 The ESP32-S3 contains two independent cores: **Core 0** (PRO_CPU) and **Core 1** (APP_CPU). By default, the FreeRTOS scheduler can run tasks on either core. To guarantee deterministic data acquisition, the firmware uses **Core Pinning** via `xTaskCreatePinnedToCore`.
 
-```mermaid
-matrix
-    Core 0 (Sensing Core)                 | Core 1 (Networking/Mgmt Core)
-    --------------------------------------|--------------------------------------
-    sensor_task (Prio 5)                  | transmission_task (Prio 4)
-    [SPI Reads, FIFO Polling, Packetizing]| [LwIP Socket Send, UDP Transport]
-                                          | scheduler_task (Prio 3)
-                                          | mqtt_status_task (Prio 2)
-                                          | idle_monitor_task (Prio 2)
-                                          | wifi_reconnect_task (Prio 1)
-```
+| Core 0 (Sensing Core) | Core 1 (Networking/Mgmt Core) |
+| :--- | :--- |
+| **`sensor_task`** (Prio 5)<br>• SPI Reads<br>• FIFO Polling<br>• Data Packetizing | **`transmission_task`** (Prio 4)<br>• LwIP Socket Send<br>• UDP Transport |
+| | **`scheduler_task`** (Prio 3)<br>• Periodic timing trigger |
+| | **`mqtt_status_task`** (Prio 2)<br>• Device status telemetry |
+| | **`idle_monitor_task`** (Prio 2)<br>• Inactivity safety monitor |
+| | **`wifi_reconnect_task`** (Prio 1)<br>• Connection persistence |
 
 ### 1.1 Decoupling Philosophy
 - **Physical Sensing (Core 0)**: High-speed sensor polling is sensitive to jitter. If the sensor reading is delayed, the IIS3DWB's hardware FIFO will overrun, leading to data loss. Core 0 is dedicated to running `sensor_task`.

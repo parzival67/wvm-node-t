@@ -9,16 +9,14 @@ This document provides a detailed walkthrough of each component in the WVM Node 
 The entry point of the firmware is located in [main.c](file:///d:/docs/PROJECTS/WVM/firmware/wvm-node-t/main/main.c). The `app_main` function executes a sequential startup procedure before yielding execution to an idle background loop.
 
 ```mermaid
-chronology
-    title System Startup Sequence
-    1823: NVS Initialization : Initialize flash storage partition via nvs_flash_init()
-    1824: Configuration Load : Read device_config_t from NVS or apply hardcoded fallbacks
-    1825: WiFi Setup : Set up STA mode, configure IP (DHCP/Static), start reconnection task
-    1826: MQTT Setup : Connect to broker, register message router handlers, start status publisher
-    1827: Sensor Init : Initialize SPI bus, detect IIS3DWB (0x7B WHO_AM_I), load offsets
-    1828: Device Manager : Enable Power Management, DFS, Light Sleep, WiFi power save
-    1829: Scheduler Init : Start periodic scheduling task
-    1830: Idle Loop : Yield main thread to low-power delays
+flowchart TD
+    Step1[1. NVS Initialization] -->|nvs_flash_init| Step2[2. Configuration Load]
+    Step2 -->|nvs_config_load| Step3[3. WiFi Setup]
+    Step3 -->|wifi_manager_init| Step4[4. MQTT Setup]
+    Step4 -->|mqtt_manager_init| Step5[5. Sensor Init]
+    Step5 -->|acquisition_init| Step6[6. Device Manager]
+    Step6 -->|device_manager_init| Step7[7. Scheduler Init]
+    Step7 -->|scheduler_init| Step8[8. Idle Loop]
 ```
 
 ---

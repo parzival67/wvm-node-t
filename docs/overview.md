@@ -11,7 +11,7 @@ The firmware utilizes the dual-core topology of the Xtensa LX7 microprocessor in
 ```mermaid
 graph TD
     subgraph Hardware Layer
-        IIS3DWB[ST IIS3DWB Accelerometer] -- SPI "10 MHz (Mode 3)" --> ESP32S3[ESP32-S3 MCU]
+        IIS3DWB[ST IIS3DWB Accelerometer] -->|SPI 10 MHz Mode 3| ESP32S3[ESP32-S3 MCU]
         LED[Built-in LED GPIO 21]
     end
 
@@ -38,7 +38,7 @@ graph TD
     WiFiMgr --> LED
 
     %% Software Inter-core communication
-    SensorTask -- "FreeRTOS Queue (fifo_queue)" --> TxTask
+    SensorTask -->|FreeRTOS Queue fifo_queue| TxTask
     CmdRouter --> DevMgr
     DevMgr --> AcqEngine
     DevMgr --> WiFiMgr
