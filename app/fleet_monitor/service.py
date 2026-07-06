@@ -223,7 +223,35 @@ class WVMService:
             ip_address = payload.get("ip", "—")
             progress = payload.get("progress", 0)
 
+            # Evict old device ID immediately upon successful OTA (since it is rebooting)
+            if state == "OTA_DONE" or progress >= 100:
+                with self.devices_lock:
+                    if device_name in self.devices:
+                        old_dev = self.devices[device_name]
+                        try:
+                            old_dev.stop_streaming()
+                        except Exception:
+                            pass
+                        del self.devices[device_name]
+                        self.log(f"[OTA] Evicted updating device '{device_name}' (OTA complete, rebooting...)")
+                return
+
             with self.devices_lock:
+                if len(device_name) >= 12:
+                    mac_suffix = device_name[-12:].lower()
+                    to_remove = []
+                    for existing_name in list(self.devices.keys()):
+                        if existing_name.lower() != device_name.lower() and existing_name.lower().endswith(mac_suffix):
+                            to_remove.append(existing_name)
+                    for name in to_remove:
+                        old_dev = self.devices[name]
+                        try:
+                            old_dev.stop_streaming()
+                        except Exception:
+                            pass
+                        del self.devices[name]
+                        self.log(f"[STALE] Evicted old device ID '{name}' (new ID '{device_name}' registered)")
+
                 if device_name not in self.devices:
                     port = self.next_udp_port
                     self.next_udp_port += 1

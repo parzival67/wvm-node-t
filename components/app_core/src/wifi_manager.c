@@ -20,7 +20,8 @@ static void event_handler(void *arg, esp_event_base_t event_base,
         wifi_event_sta_disconnected_t *evt = (wifi_event_sta_disconnected_t *)event_data;
         wifi_connected = false;
         gpio_set_level(LED_BUILTIN, 1); // Turn LED off (inverted logic)
-        ESP_LOGE(TAG, "Disconnected (Reason: %d) — will retry in 5 seconds", evt->reason);
+        ESP_LOGW(TAG, "Disconnected (Reason: %d) — reconnecting immediately...", evt->reason);
+        esp_wifi_connect();
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
         wifi_connected = true;

@@ -295,7 +295,7 @@ def _create_ota_row(name):
         dpg.add_text(name, color=(100, 200, 255))
         dpg.add_text("—",       tag=f"ota_ip_{name}")
         dpg.add_text("UNKNOWN", tag=f"ota_state_{name}", color=(251, 191, 36))
-        dpg.add_progress_bar(tag=f"ota_progress_{name}", default_value=0.0, overlay="0%", width=-1)
+        dpg.add_progress_bar(tag=f"ota_progress_{name}", default_value=0.0, overlay="0%", width=180)
 
 def _remove_ota_row(name):
     tags = [
@@ -752,7 +752,7 @@ def build_gui(service):
                             dpg.add_table_column(parent="ota_table", label="Device Name",   width_fixed=True,  init_width_or_weight=160)
                             dpg.add_table_column(parent="ota_table", label="IP Address",    width_fixed=True,  init_width_or_weight=130)
                             dpg.add_table_column(parent="ota_table", label="State",         width_fixed=True,  init_width_or_weight=90)
-                            dpg.add_table_column(parent="ota_table", label="OTA Progress",  width_stretch=True, init_width_or_weight=0)
+                            dpg.add_table_column(parent="ota_table", label="OTA Progress",  width_fixed=True,  init_width_or_weight=200)
 
         dpg.add_spacer(height=4)
 
