@@ -3,7 +3,7 @@ import time
 import socket
 import json
 import threading
-from http.server import HTTPServer, SimpleHTTPRequestHandler
+from http.server import HTTPServer, SimpleHTTPRequestHandler, ThreadingHTTPServer
 import paho.mqtt.client as mqtt
 from .device import WVMDevice
 
@@ -353,7 +353,7 @@ class WVMService:
         self.ota_directory = directory
         outer_service = self
 
-        class DualStackServer(HTTPServer):
+        class DualStackServer(ThreadingHTTPServer):
             def handle_error(self, request, client_address):
                 pass
 
