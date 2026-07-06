@@ -510,7 +510,7 @@ def update_ui(service):
             dpg.configure_item(f"loss_{name}", color=loss_color)
 
             # Enable/disable START and STOP based on streaming state
-            if dev.is_streaming:
+            if dev.is_streaming or dev.state == "STREAMING":
                 dpg.configure_item(f"btn_start_{name}", enabled=False)
                 dpg.configure_item(f"btn_stop_{name}",  enabled=True)
             else:

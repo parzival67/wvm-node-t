@@ -136,6 +136,11 @@ void command_router_dispatch(const char *payload, size_t len) {
         ESP_LOGE(TAG, "Unknown command: '%s'", start);
     }
 
+    // Publish updated status immediately after processing any command
+    const char *state = device_manager_get_state_string();
+    int rssi = wifi_manager_get_rssi();
+    mqtt_manager_publish_status(state, rssi);
+
     free(cmd);
 }
 
