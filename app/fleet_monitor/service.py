@@ -87,14 +87,32 @@ class WVMService:
     # ------------------------------------------------------------------ #
 
     def _detect_local_ip(self):
+        # 1. Try routing query for a public IP to get the primary physical interface
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("8.8.8.8", 1))
+            ip = s.getsockname()[0]
+            if ip and ip != "127.0.0.1":
+                return ip
+        except Exception:
+            pass
+        finally:
+            s.close()
+
+        # 2. Try routing query to the broker IP
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             s.connect((self.broker_ip, 1))
-            return s.getsockname()[0]
+            ip = s.getsockname()[0]
+            if ip and ip != "127.0.0.1":
+                return ip
         except Exception:
-            return "192.168.137.1"
+            pass
         finally:
             s.close()
+
+        # Fallback
+        return "192.168.137.1"
 
     # ------------------------------------------------------------------ #
     #  Lifecycle
@@ -299,10 +317,24 @@ class WVMService:
             self.log(f"[{device_name}] Already streaming — stopping first")
             dev.stop_streaming()
 
+        # Resolve correct local IP for the interface facing the device
+        target_ip = dev.ip_address
+        resolved_local_ip = self.local_ip
+        if target_ip and target_ip != "—":
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                s.connect((target_ip, 1))
+                ip = s.getsockname()[0]
+                s.close()
+                if ip != "127.0.0.1":
+                    resolved_local_ip = ip
+            except Exception:
+                pass
+
         ok, msg = dev.start_streaming()
         if ok:
             self.log(f"[{device_name}] {msg}")
-            self.publish_cmd(device_name, f"START {self.local_ip}:{dev.udp_port}")
+            self.publish_cmd(device_name, f"START {resolved_local_ip}:{dev.udp_port}")
         else:
             self.log(f"[!] [{device_name}] UDP bind failed: {msg}")
 

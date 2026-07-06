@@ -138,7 +138,6 @@ _stop_callbacks   = {}
 _axis_callbacks   = {}
 _range_callbacks  = {}
 _test_callbacks   = {}
-_cal_callbacks    = {}
 
 
 def _make_device_callbacks(name):
@@ -163,21 +162,16 @@ def _make_device_callbacks(name):
         if _service:
             _service.send_self_test(name)
 
-    def _cal(s, a):
-        if _service:
-            _service.send_calibrate(name)
-
     _start_callbacks[name]  = _start
     _stop_callbacks[name]   = _stop
     _axis_callbacks[name]   = _axis
     _range_callbacks[name]  = _range
     _test_callbacks[name]   = _test
-    _cal_callbacks[name]    = _cal
 
 
 def _remove_device_callbacks(name):
     for d in (_start_callbacks, _stop_callbacks, _axis_callbacks,
-              _range_callbacks, _test_callbacks, _cal_callbacks):
+              _range_callbacks, _test_callbacks):
         d.pop(name, None)
 
 
@@ -363,8 +357,6 @@ def _create_device_row(name):
 
             dpg.add_button(label="TEST", width=44, tag=f"btn_test_{name}",
                            callback=_test_callbacks[name])
-            dpg.add_button(label="CAL",  width=38, tag=f"btn_cal_{name}",
-                           callback=_cal_callbacks[name])
 
 
 def _remove_device_row(name):
@@ -375,7 +367,7 @@ def _remove_device_row(name):
         f"state_{name}", f"rssi_{name}", f"port_{name}",
         f"rate_{name}", f"tput_{name}", f"loss_{name}", f"jitter_{name}",
         f"axis_{name}", f"range_{name}",
-        f"btn_start_{name}", f"btn_stop_{name}", f"btn_test_{name}", f"btn_cal_{name}",
+        f"btn_start_{name}", f"btn_stop_{name}", f"btn_test_{name}",
     ]
     for tag in tags:
         try:
