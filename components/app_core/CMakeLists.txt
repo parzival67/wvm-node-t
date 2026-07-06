@@ -20,4 +20,5 @@ idf_component_register(
         esp_http_client
         mqtt
         json
+        app_update
 )

@@ -20,12 +20,110 @@ from scipy import signal
 from scipy.integrate import cumulative_trapezoid
 import sys
 import ctypes
+import paho.mqtt.client as mqtt
+import json
 
 # ===============================================
 # CONFIG / DEFAULTS
 # ===============================================
 ESP_CONTROL_IP = "192.168.137.63"
 TCP_PORT       = 8888
+SELECTED_DEVICE_NAME = None
+
+# MQTT CONFIG / DEFAULTS
+MQTT_BROKER = "192.168.137.1"
+MQTT_PORT = 1883
+mqtt_client = None
+mqtt_connected = False
+discovered_devices = {}  # device_name -> {"ip": ip, "last_seen": time}
+discovered_lock = threading.Lock()
+
+def on_mqtt_connect(client, userdata, flags, reason_code, properties=None):
+    global mqtt_connected
+    rc = reason_code if isinstance(reason_code, int) else reason_code.value
+    if rc == 0:
+        mqtt_connected = True
+        client.subscribe("wvm/+/status", qos=0)
+        print(f"[MQTT] Connected to broker and subscribed to wvm/+/status")
+    else:
+        mqtt_connected = False
+        print(f"[MQTT] Connection failed with code {rc}")
+
+def on_mqtt_disconnect(client, userdata, flags, reason_code, properties=None):
+    global mqtt_connected
+    mqtt_connected = False
+    print("[MQTT] Disconnected from broker")
+
+def on_mqtt_message(client, userdata, msg):
+    try:
+        parts = msg.topic.split("/")
+        if len(parts) < 3:
+            return
+        device_name = parts[1]
+        payload = json.loads(msg.payload.decode("utf-8"))
+        ip_address = payload.get("ip")
+        rssi = payload.get("rssi", "--")
+        if ip_address:
+            with discovered_lock:
+                discovered_devices[device_name] = {
+                    "ip": ip_address,
+                    "last_seen": time.time(),
+                    "rssi": rssi
+                }
+            if device_name == SELECTED_DEVICE_NAME:
+                if dpg.does_item_exist("conn_rssi_txt"):
+                    dpg.set_value("conn_rssi_txt", str(rssi))
+    except Exception as e:
+        print(f"[MQTT MESSAGE ERR] {e}")
+
+def start_mqtt_client(broker_ip, broker_port):
+    global mqtt_client, mqtt_connected
+    if mqtt_client:
+        try:
+            mqtt_client.loop_stop()
+            mqtt_client.disconnect()
+        except Exception:
+            pass
+    
+    try:
+        try:
+            mqtt_client = mqtt.Client(
+                callback_api_version=mqtt.CallbackAPIVersion.VERSION2
+                if hasattr(mqtt, "CallbackAPIVersion") else None
+            )
+        except Exception:
+            mqtt_client = mqtt.Client()
+            
+        mqtt_client.on_connect = on_mqtt_connect
+        mqtt_client.on_disconnect = on_mqtt_disconnect
+        mqtt_client.on_message = on_mqtt_message
+        
+        mqtt_client.connect(broker_ip, broker_port, keepalive=60)
+        mqtt_client.loop_start()
+    except Exception as e:
+        print(f"[MQTT CONN ERR] {e}")
+        mqtt_connected = False
+
+def reconnect_mqtt_callback():
+    if not dpg.does_item_exist("mqtt_broker_input"):
+        return
+    broker = dpg.get_value("mqtt_broker_input").strip()
+    port = int(dpg.get_value("mqtt_port_input"))
+    update_status(f"Connecting to MQTT broker {broker}:{port}...")
+    start_mqtt_client(broker, port)
+
+def device_selected(sender, value):
+    global ESP_CONTROL_IP, SELECTED_DEVICE_NAME
+    SELECTED_DEVICE_NAME = value
+    with discovered_lock:
+        device_info = discovered_devices.get(value)
+    if device_info:
+        ip = device_info["ip"]
+        ESP_CONTROL_IP = ip
+        dpg.set_value("ip_input", ip)
+        update_status(f"Selected device: {value} ({ip})")
+        # Automatically test connection in background
+        threading.Thread(target=test_connection, daemon=True).start()
 
 def find_free_udp_port(start_port=12345, max_attempts=20):
     for port in range(start_port, start_port + max_attempts):
@@ -144,42 +242,77 @@ def resource_path(relative_path):
         base_path = os.path.abspath(".")
     return os.path.join(base_path, relative_path)
 
-def send_command(cmd):
+def detect_local_ip(target_ip):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(4.0)
-        s.connect((ESP_CONTROL_IP, TCP_PORT))
-        s.sendall((cmd + "\n").encode())
-        resp = s.recv(128).decode(errors="ignore").strip()
+        s.connect((target_ip, 1))
+        return s.getsockname()[0]
+    except Exception:
+        return "192.168.137.1"
+    finally:
         s.close()
-        print(f"[TCP] {cmd} → {resp}")
-        return resp
+
+def find_device_name_by_ip(ip):
+    with discovered_lock:
+        for name, info in discovered_devices.items():
+            if info["ip"] == ip:
+                return name
+    return None
+
+def send_command(cmd):
+    global SELECTED_DEVICE_NAME
+    if not SELECTED_DEVICE_NAME:
+        SELECTED_DEVICE_NAME = find_device_name_by_ip(ESP_CONTROL_IP)
+        
+    if not SELECTED_DEVICE_NAME:
+        print(f"[MQTT CMD ERR] No device selected/found for IP {ESP_CONTROL_IP} to send command: {cmd}")
+        return ""
+        
+    if not mqtt_connected or not mqtt_client:
+        print(f"[MQTT CMD ERR] MQTT broker not connected")
+        return ""
+        
+    topic = f"wvm/{SELECTED_DEVICE_NAME}/command"
+    try:
+        info = mqtt_client.publish(topic, cmd, qos=1)
+        if info.rc == mqtt.MQTT_ERR_SUCCESS:
+            print(f"[MQTT CMD] {topic} → {cmd}")
+            return "OK"
+        else:
+            print(f"[MQTT CMD ERR] Publish failed for {cmd}: rc={info.rc}")
+            return ""
     except Exception as e:
-        print("[TCP ERROR]", e)
+        print(f"[MQTT CMD ERROR] {e}")
         return ""
 
 def test_connection():
+    global ESP_CONTROL_IP, SELECTED_DEVICE_NAME, last_ping_ms
     ip = dpg.get_value("ip_input")
-    port = dpg.get_value("port_input")
-    global ESP_CONTROL_IP, TCP_PORT, last_ping_ms
     ESP_CONTROL_IP = ip
-    TCP_PORT = int(port)
-    ping_ms = None
-    try:
-        start = time.time()
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(2.0)
-        s.connect((ESP_CONTROL_IP, TCP_PORT))
-        s.close()
-        ping_ms = (time.time() - start) * 1000.0
-        last_ping_ms = ping_ms
+    
+    if not SELECTED_DEVICE_NAME:
+        SELECTED_DEVICE_NAME = find_device_name_by_ip(ESP_CONTROL_IP)
         
-        update_status("✓ Connection OK", (100, 255, 100))
-        update_conn_signal_display(last_ping_ms)
-        return True
-    except Exception as e:
-        update_status(f"✗ Connection Failed: {e}", (255, 100, 100))
+    if not SELECTED_DEVICE_NAME:
+        update_status(f"✗ Connection Failed: Device at {ESP_CONTROL_IP} not discovered", (255, 100, 100))
         return False
+        
+    with discovered_lock:
+        device_info = discovered_devices.get(SELECTED_DEVICE_NAME)
+        
+    if device_info:
+        age = time.time() - device_info["last_seen"]
+        if age < 30.0:
+            ping_ms = age * 1000.0
+            last_ping_ms = ping_ms
+            update_status(f"✓ {SELECTED_DEVICE_NAME} Online (seen {int(age)}s ago)", (100, 255, 100))
+            update_conn_signal_display(last_ping_ms)
+            return True
+            
+    last_ping_ms = None
+    update_conn_signal_display(None)
+    update_status(f"✗ Connection Failed: {SELECTED_DEVICE_NAME} Offline / Timeout", (255, 100, 100))
+    return False
 
 def update_status(msg, color=(255, 180, 100)):
     try:
@@ -283,7 +416,8 @@ def fs_changed(sender, value):
 def start_streaming():
     global running
     clear_data_buffers()
-    resp = send_command(f"START {UDP_PORT}")
+    local_ip = detect_local_ip(ESP_CONTROL_IP)
+    resp = send_command(f"START {local_ip}:{UDP_PORT}")
     running = True
     selected_axis = dpg.get_value("cfg_axis")
     send_command(f"SET_AXIS {selected_axis}")
@@ -306,12 +440,12 @@ def stop_streaming():
 # ===============================================
 
 def connection_monitor_thread():
-    """Background thread to continuously monitor ping."""
-    global conn_monitor_running, ESP_CONTROL_IP, TCP_PORT, last_ping_ms
+    """Background thread to continuously monitor device status."""
+    global conn_monitor_running, ESP_CONTROL_IP, SELECTED_DEVICE_NAME, last_ping_ms
     
     while conn_monitor_running:
         try:
-            # If streaming is active and we are receiving UDP data, avoid TCP socket exhaustion
+            # If streaming is active and we are receiving UDP data, avoid TCP socket checks
             if running and (time.time() - last_udp_time < 2.5):
                 last_ping_ms = 1.0  # Virtual low ping
                 try:
@@ -321,23 +455,36 @@ def connection_monitor_thread():
                 except Exception:
                     pass
             else:
-                ping_ms = None
-                try:
-                    start = time.time()
-                    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                    s.settimeout(1.5)
-                    s.connect((ESP_CONTROL_IP, TCP_PORT))
-                    s.close()
-                    ping_ms = (time.time() - start) * 1000.0
+                if not SELECTED_DEVICE_NAME:
+                    SELECTED_DEVICE_NAME = find_device_name_by_ip(ESP_CONTROL_IP)
+                
+                if SELECTED_DEVICE_NAME:
+                    with discovered_lock:
+                        device_info = discovered_devices.get(SELECTED_DEVICE_NAME)
                     
-                    # Update only if ping succeeded
-                    if ping_ms is not None:
-                        last_ping_ms = ping_ms
-                        update_conn_signal_display(last_ping_ms)
-                        
-                except Exception as e:
-                    print(f"[CONN MONITOR] Connection failed: {e}")
-                    pass
+                    if device_info:
+                        age = time.time() - device_info["last_seen"]
+                        if age < 30.0:
+                            last_ping_ms = age * 1000.0
+                            update_conn_signal_display(last_ping_ms)
+                            rssi = device_info.get("rssi", "--")
+                            if dpg.does_item_exist("conn_rssi_txt"):
+                                dpg.set_value("conn_rssi_txt", str(rssi))
+                        else:
+                            last_ping_ms = None
+                            update_conn_signal_display(None)
+                            if dpg.does_item_exist("conn_rssi_txt"):
+                                dpg.set_value("conn_rssi_txt", "--")
+                    else:
+                        last_ping_ms = None
+                        update_conn_signal_display(None)
+                        if dpg.does_item_exist("conn_rssi_txt"):
+                            dpg.set_value("conn_rssi_txt", "--")
+                else:
+                    last_ping_ms = None
+                    update_conn_signal_display(None)
+                    if dpg.does_item_exist("conn_rssi_txt"):
+                        dpg.set_value("conn_rssi_txt", "--")
             
         except Exception as e:
             print(f"[CONN MONITOR ERROR] {e}")
@@ -1001,6 +1148,18 @@ with dpg.theme(tag="red_plus_theme"):
         dpg.add_theme_style(dpg.mvPlotStyleVar_MarkerWeight, 3.0, category=dpg.mvThemeCat_Plots)
         dpg.add_theme_style(dpg.mvPlotStyleVar_Marker, dpg.mvPlotMarker_Cross, category=dpg.mvThemeCat_Plots)
 
+with dpg.theme(tag="green_btn_theme"):
+    with dpg.theme_component(dpg.mvButton):
+        dpg.add_theme_color(dpg.mvThemeCol_Button, (25, 120, 60))
+        dpg.add_theme_color(dpg.mvThemeCol_ButtonHovered, (35, 150, 75))
+        dpg.add_theme_color(dpg.mvThemeCol_ButtonActive, (15, 95, 48))
+
+with dpg.theme(tag="red_btn_theme"):
+    with dpg.theme_component(dpg.mvButton):
+        dpg.add_theme_color(dpg.mvThemeCol_Button, (160, 38, 38))
+        dpg.add_theme_color(dpg.mvThemeCol_ButtonHovered, (190, 50, 50))
+        dpg.add_theme_color(dpg.mvThemeCol_ButtonActive, (130, 28, 28))
+
 dpg.bind_theme("sci")
 
 def apply_fft_config():
@@ -1074,25 +1233,61 @@ def time_autoscale_changed(sender, value):
 with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
     with dpg.group(horizontal=True):
         with dpg.child_window(width=380, height=-25):
-            dpg.add_text("CONNECTION PARAMETERS", color=(100,200,255))
-            dpg.bind_item_font(dpg.last_item(), font_bold)
-            with dpg.group(horizontal=True):
-                dpg.add_input_text(label="IP", default_value=ESP_CONTROL_IP, width=130, tag="ip_input")
-                dpg.add_spacer(width=10)
-                dpg.add_input_int(label="Port", default_value=TCP_PORT, width=120, tag="port_input")
-            with dpg.group(horizontal=True):
-                dpg.add_button(label="TEST CONNECTION", width=110, callback=test_connection)
-                dpg.add_button(label="START", callback=start_streaming)
-                dpg.add_button(label="STOP", callback=stop_streaming)
-            with dpg.group(horizontal=True):
-                dpg.add_text("PING:", color=(255,255,255))
-                dpg.bind_item_font(dpg.last_item(), font_bold)
-                dpg.add_text(default_value="--", color=(162,222,255), tag="conn_ping_txt")
-                dpg.add_text("ms", color=(162,222,255))
-                dpg.add_spacer(width=5)
-                dpg.add_text("LOST PKTS:", color=(255,255,255))
-                dpg.bind_item_font(dpg.last_item(), font_bold)
-                dpg.add_text(default_value="0", color=(255,100,100), tag="lost_packets_txt")
+            with dpg.collapsing_header(label="CONNECTION PARAMETERS", default_open=True, tag="conn_params_header"):
+                dpg.bind_item_font("conn_params_header", font_bold)
+                
+                with dpg.group(tag="conn_params_children_group"):
+                    dpg.bind_item_font("conn_params_children_group", font_default)
+                    dpg.add_spacer(height=2)
+                    
+                    # Active WVM Device
+                    dpg.add_combo([], label="Devices", tag="device_dropdown", callback=device_selected, width=240)
+                    with dpg.group(horizontal=True):
+                        dpg.add_text("Device IP:", color=(150, 150, 150))
+                        dpg.add_text(default_value=ESP_CONTROL_IP, tag="ip_input", color=(162, 222, 255))
+                        dpg.add_spacer(width=20)
+                        dpg.add_button(label="TEST CONN", width=90, callback=test_connection)
+                    
+                    dpg.add_spacer(height=2)
+                    dpg.add_separator()
+                    dpg.add_spacer(height=2)
+                    
+                    # MQTT Broker Settings
+                    with dpg.group(horizontal=True):
+                        dpg.add_text("Broker IP:", color=(150, 150, 150))
+                        dpg.add_input_text(default_value=MQTT_BROKER, tag="mqtt_broker_input", width=105)
+                        dpg.add_input_int(default_value=MQTT_PORT, tag="mqtt_port_input", width=45, step=0, label="")
+                        dpg.add_spacer(width=5)
+                        dpg.add_button(label="CONN", width=55, callback=reconnect_mqtt_callback)
+                    
+                    dpg.add_spacer(height=2)
+                    dpg.add_separator()
+                    dpg.add_spacer(height=2)
+                    
+                    # Streaming Controls
+                    with dpg.group(horizontal=True):
+                        dpg.add_button(label="START STREAM", tag="btn_start", width=155, height=24, callback=start_streaming)
+                        dpg.add_button(label="STOP STREAM", tag="btn_stop", width=155, height=24, callback=stop_streaming)
+                    
+                    dpg.add_spacer(height=4)
+                    
+                    # Status Readouts
+                    with dpg.group(horizontal=True):
+                        dpg.add_text("PING:", color=(255,255,255))
+                        dpg.bind_item_font(dpg.last_item(), font_bold)
+                        dpg.add_text(default_value="--", color=(162,222,255), tag="conn_ping_txt")
+                        dpg.add_text("ms", color=(162,222,255))
+                        
+                        dpg.add_spacer(width=4)
+                        dpg.add_text("RSSI:", color=(255,255,255))
+                        dpg.bind_item_font(dpg.last_item(), font_bold)
+                        dpg.add_text(default_value="--", color=(162,222,255), tag="conn_rssi_txt")
+                        dpg.add_text("dBm", color=(162,222,255))
+                        
+                        dpg.add_spacer(width=4)
+                        dpg.add_text("LOST:", color=(255,255,255))
+                        dpg.bind_item_font(dpg.last_item(), font_bold)
+                        dpg.add_text(default_value="0", color=(255,100,100), tag="lost_packets_txt")
             
             dpg.add_spacer(height=2)
             dpg.add_separator()
@@ -1288,6 +1483,7 @@ threading.Thread(target=connection_monitor_thread, daemon=True).start()
 
 update_sensitivity_display()
 update_freq_resolution()
+start_mqtt_client(MQTT_BROKER, MQTT_PORT)
 
 # Bind crosshair themes
 try:
@@ -1297,6 +1493,8 @@ try:
     dpg.bind_item_theme("time_hline", "crosshair_theme")
     dpg.bind_item_theme("fft_intersection", "red_plus_theme")
     dpg.bind_item_theme("time_intersection", "red_plus_theme")
+    dpg.bind_item_theme("btn_start", "green_btn_theme")
+    dpg.bind_item_theme("btn_stop", "red_btn_theme")
 except Exception as e:
     print(f"[THEME BIND ERR] {e}")
 
@@ -1372,6 +1570,8 @@ def update_peaks_table(peaks):
 # ===============================================
 last_config_update = 0
 last_plot_update = 0
+last_devices_update = 0
+last_known_devices = []
 
 last_peaks_displayed = []
 last_metrics_displayed = {}
@@ -1384,6 +1584,22 @@ while dpg.is_dearpygui_running():
     if now - last_config_update > 0.5:
         apply_fft_config()
         last_config_update = now
+
+    if now - last_devices_update > 1.0:
+        last_devices_update = now
+        # Prune devices that haven't sent status in 30 seconds
+        with discovered_lock:
+            for name, info in list(discovered_devices.items()):
+                if now - info["last_seen"] > 30.0:
+                    del discovered_devices[name]
+            current_devices = sorted(list(discovered_devices.keys()))
+        
+        if current_devices != last_known_devices:
+            last_known_devices = current_devices
+            dpg.configure_item("device_dropdown", items=current_devices)
+            if len(current_devices) == 1 and SELECTED_DEVICE_NAME is None:
+                dpg.set_value("device_dropdown", current_devices[0])
+                device_selected("device_dropdown", current_devices[0])
 
     selected_axis = dpg.get_value('cfg_axis')
     data_src = x_data if selected_axis == "X" else (y_data if selected_axis == "Y" else z_data)
