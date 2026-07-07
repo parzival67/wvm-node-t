@@ -95,9 +95,6 @@ void nvs_config_load(void) {
     g_device_config.stream_duration_sec = val_u32;
   }
 
-  size = CONFIG_STR_MAX_LEN;
-  nvs_get_str(h, "mach_id", g_device_config.machine_id, &size);
-
   nvs_close(h);
   printf("[CONFIG] Loaded settings from NVS. Machine ID: %s\n",
          g_device_config.machine_id);
@@ -122,7 +119,6 @@ void nvs_config_save(const device_config_t *cfg) {
   nvs_set_u32(h, "idle_to", cfg->idle_timeout_sec);
   nvs_set_u32(h, "meas_int", cfg->measurement_interval_sec);
   nvs_set_u32(h, "str_dur", cfg->stream_duration_sec);
-  nvs_set_str(h, "mach_id", cfg->machine_id);
 
   nvs_commit(h);
   nvs_close(h);

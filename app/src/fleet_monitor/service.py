@@ -167,6 +167,7 @@ class WVMService:
         return client
 
     def _connect_mqtt(self):
+        self._disconnect_mqtt()
         try:
             self._client = self._build_client()
             self._client.connect(self.broker_ip, self.broker_port, keepalive=60)
@@ -203,21 +204,31 @@ class WVMService:
     #  MQTT callbacks
     # ------------------------------------------------------------------ #
 
-    def _on_connect(self, client, userdata, flags, reason_code, properties=None):
-        rc = reason_code if isinstance(reason_code, int) else reason_code.value
-        if rc == 0:
+    def _on_connect(self, client, userdata, flags, rc, *args, **kwargs):
+        code = rc
+        if hasattr(code, "value"):
+            code = code.value
+        if code == 0:
             self.mqtt_connected = True
             self.log(f"MQTT connected to {self.broker_ip}:{self.broker_port}")
             client.subscribe("wvm/+/status", qos=0)
             self.log("Subscribed to wvm/+/status (wildcard)")
         else:
-            self.log(f"MQTT connection refused (code {rc}). Will retry.")
+            self.log(f"MQTT connection refused (code {code}). Will retry.")
             self._schedule_reconnect()
 
-    def _on_disconnect(self, client, userdata, flags, reason_code, properties=None):
-        rc = reason_code if isinstance(reason_code, int) else (
-            reason_code.value if hasattr(reason_code, "value") else str(reason_code)
-        )
+    def _on_disconnect(self, client, userdata, *args, **kwargs):
+        # Support both paho-mqtt v1 (3 args: client, userdata, rc)
+        # and v2 (5 args: client, userdata, flags, reason_code, properties)
+        rc = None
+        if len(args) == 1:
+            rc = args[0]
+        elif len(args) >= 2:
+            rc = args[1]
+
+        if rc is not None and hasattr(rc, "value"):
+            rc = rc.value
+
         self.mqtt_connected = False
         if self._running:
             self.log(f"MQTT disconnected (code {rc}). Reconnecting...")
@@ -371,6 +382,25 @@ class WVMService:
 
     def send_ota(self, device_name, url):
         self.publish_cmd(device_name, f"OTA {url}")
+
+    def send_reboot(self, device_name):
+        self.publish_cmd(device_name, "REBOOT")
+
+    def publish_config(self, device_name, config_json_str):
+        if not self.mqtt_connected or not self._client:
+            self.log(f"[!] Cannot send config to '{device_name}': MQTT not connected")
+            return False
+        topic = f"wvm/{device_name}/config"
+        try:
+            result = self._client.publish(topic, config_json_str, qos=1)
+            if result.rc != mqtt.MQTT_ERR_SUCCESS:
+                self.log(f"[!] Config publish error for '{device_name}': rc={result.rc}")
+                return False
+            self.log(f"[CONFIG → {device_name}] '{config_json_str}'")
+            return True
+        except Exception as e:
+            self.log(f"[!] Config publish exception for '{device_name}': {e}")
+            return False
 
     # ------------------------------------------------------------------ #
     #  Background loops

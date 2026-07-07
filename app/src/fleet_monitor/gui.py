@@ -12,6 +12,7 @@ _service = None          # Global ref set in build_gui
 _font_bold = None
 _known_devices = set()   # Last rendered device set for dirty-check
 _known_devices_ota = set()
+_known_devices_config = set()
 _table_lock = threading.Lock()
 
 
@@ -62,7 +63,7 @@ def handle_log_line(log_line):
 def _cb_toggle_mqtt(sender, app_data):
     if not _service:
         return
-    if _service.mqtt_connected:
+    if _service._running:
         _service.stop()
         dpg.configure_item("btn_connect_mqtt", label="CONNECT MQTT")
         dpg.set_value("lbl_mqtt_status", "DISCONNECTED")
@@ -240,6 +241,28 @@ def _cb_start_ota_updates(sender, app_data):
         _service.log(f"[!] OTA Error: Selected file does not exist: {bin_path}")
         return
 
+    targets = []
+    global _known_devices_ota
+    for name in _known_devices_ota:
+        chk_tag = f"chk_ota_{name}"
+        if dpg.does_item_exist(chk_tag) and dpg.get_value(chk_tag):
+            targets.append(name)
+
+    if not targets:
+        _service.log("[!] OTA Error: No devices selected for update.")
+        return
+
+    # Show confirmation popup centered
+    vp_w = dpg.get_viewport_width() or 1280
+    vp_h = dpg.get_viewport_height() or 720
+    dpg.configure_item("ota_confirm_popup", show=True, pos=[(vp_w - 550) // 2, (vp_h - 120) // 2], width=550, height=120)
+
+def _cb_start_ota_updates_confirmed(sender, app_data):
+    dpg.configure_item("ota_confirm_popup", show=False)
+    if not _service:
+        return
+
+    bin_path = dpg.get_value("txt_ota_bin_path").strip()
     directory = os.path.dirname(bin_path)
     filename = os.path.basename(bin_path)
 
@@ -254,10 +277,6 @@ def _cb_start_ota_updates(sender, app_data):
         chk_tag = f"chk_ota_{name}"
         if dpg.does_item_exist(chk_tag) and dpg.get_value(chk_tag):
             targets.append(name)
-
-    if not targets:
-        _service.log("[!] OTA Error: No devices selected for update.")
-        return
 
     _service.log(f"Initiating OTA update for devices: {', '.join(targets)}")
 
@@ -311,6 +330,163 @@ def _remove_ota_row(name):
                 dpg.delete_item(tag)
         except Exception:
             pass
+
+# Config callbacks and row helpers
+_reboot_callbacks = {}
+
+def _make_config_callbacks(name):
+    def _reboot(sender, app_data):
+        if _service:
+            _service.log(f"[MANUAL REBOOT] Requesting reboot for '{name}'...")
+            _service.send_reboot(name)
+            if dpg.does_item_exist(f"cfg_status_{name}"):
+                dpg.set_value(f"cfg_status_{name}", "REBOOT SENT")
+                dpg.configure_item(f"cfg_status_{name}", color=(96, 165, 250))
+            
+            # Evict device from registry after manual reboot for post-reboot rediscovery
+            def manual_evict():
+                time.sleep(1.0)
+                with _service.devices_lock:
+                    if name in _service.devices:
+                        old_dev = _service.devices[name]
+                        try:
+                            old_dev.stop_streaming()
+                        except Exception:
+                            pass
+                        del _service.devices[name]
+                        _service.log(f"[CONFIG] Evicted device '{name}' after manual reboot")
+            threading.Thread(target=manual_evict, daemon=True).start()
+    _reboot_callbacks[name] = _reboot
+
+def _remove_config_callbacks(name):
+    _reboot_callbacks.pop(name, None)
+
+def _create_config_row(name):
+    _make_config_callbacks(name)
+    with dpg.table_row(parent="config_table", tag=f"cfg_row_{name}"):
+        dpg.add_checkbox(default_value=False, tag=f"chk_cfg_{name}")
+        dpg.add_text(name, color=(100, 200, 255))
+        dpg.add_text("—",       tag=f"cfg_ip_{name}")
+        dpg.add_text("UNKNOWN", tag=f"cfg_state_{name}", color=(251, 191, 36))
+        dpg.add_text("READY",   tag=f"cfg_status_{name}", color=(160, 160, 160))
+        dpg.add_button(label="REBOOT", tag=f"btn_reboot_{name}", callback=_reboot_callbacks[name], width=65)
+        if dpg.does_item_exist("red_btn_theme"):
+            dpg.bind_item_theme(f"btn_reboot_{name}", "red_btn_theme")
+
+def _remove_config_row(name):
+    tags = [
+        f"cfg_row_{name}", f"chk_cfg_{name}", f"cfg_ip_{name}", 
+        f"cfg_state_{name}", f"cfg_status_{name}", f"btn_reboot_{name}"
+    ]
+    for tag in tags:
+        try:
+            if dpg.does_item_exist(tag):
+                dpg.delete_item(tag)
+        except Exception:
+            pass
+    _remove_config_callbacks(name)
+
+def _cb_config_select_all(sender, app_data):
+    global _known_devices_config
+    for name in _known_devices_config:
+        chk_tag = f"chk_cfg_{name}"
+        if dpg.does_item_exist(chk_tag):
+            dpg.set_value(chk_tag, True)
+
+def _cb_config_clear_all(sender, app_data):
+    global _known_devices_config
+    for name in _known_devices_config:
+        chk_tag = f"chk_cfg_{name}"
+        if dpg.does_item_exist(chk_tag):
+            dpg.set_value(chk_tag, False)
+
+def _cb_write_configs(sender, app_data):
+    if not _service:
+        return
+
+    import json
+    config_json = dpg.get_value("txt_config_json").strip()
+    if not config_json:
+        _service.log("[!] Config Error: Config JSON is empty.")
+        return
+
+    try:
+        json.loads(config_json)
+    except Exception as e:
+        _service.log(f"[!] Config Error: Invalid JSON syntax: {e}")
+        return
+
+    targets = []
+    global _known_devices_config
+    for name in _known_devices_config:
+        chk_tag = f"chk_cfg_{name}"
+        if dpg.does_item_exist(chk_tag) and dpg.get_value(chk_tag):
+            targets.append(name)
+
+    if not targets:
+        _service.log("[!] Config Error: No devices selected.")
+        return
+
+    # Show confirmation popup centered
+    vp_w = dpg.get_viewport_width() or 1280
+    vp_h = dpg.get_viewport_height() or 720
+    dpg.configure_item("config_confirm_popup", show=True, pos=[(vp_w - 550) // 2, (vp_h - 120) // 2], width=550, height=120)
+
+def _cb_write_configs_confirmed(sender, app_data):
+    dpg.configure_item("config_confirm_popup", show=False)
+    if not _service:
+        return
+
+    config_json = dpg.get_value("txt_config_json").strip()
+    targets = []
+    global _known_devices_config
+    for name in _known_devices_config:
+        chk_tag = f"chk_cfg_{name}"
+        if dpg.does_item_exist(chk_tag) and dpg.get_value(chk_tag):
+            targets.append(name)
+
+    autoreboot = dpg.get_value("chk_config_autoreboot")
+    _service.log(f"Writing NVS Config to devices: {', '.join(targets)} (Auto-reboot: {autoreboot})")
+
+    def push_config_thread():
+        for name in targets:
+            if dpg.does_item_exist(f"cfg_status_{name}"):
+                dpg.set_value(f"cfg_status_{name}", "WRITING...")
+                dpg.configure_item(f"cfg_status_{name}", color=(251, 191, 36))
+
+            # Send config
+            success = _service.publish_config(name, config_json)
+            
+            if success:
+                if dpg.does_item_exist(f"cfg_status_{name}"):
+                    dpg.set_value(f"cfg_status_{name}", "WRITTEN")
+                    dpg.configure_item(f"cfg_status_{name}", color=(34, 197, 94))
+                
+                if autoreboot:
+                    time.sleep(1.0)
+                    _service.log(f"[CONFIG] Auto-rebooting device '{name}' after config write...")
+                    if dpg.does_item_exist(f"cfg_status_{name}"):
+                        dpg.set_value(f"cfg_status_{name}", "REBOOTING...")
+                        dpg.configure_item(f"cfg_status_{name}", color=(96, 165, 250))
+                    _service.send_reboot(name)
+                    
+                    # Evict device from registry so it is clean-slated for rediscovery
+                    time.sleep(1.0)
+                    with _service.devices_lock:
+                        if name in _service.devices:
+                            old_dev = _service.devices[name]
+                            try:
+                                old_dev.stop_streaming()
+                            except Exception:
+                                pass
+                            del _service.devices[name]
+                            _service.log(f"[CONFIG] Evicted device '{name}' for post-reboot rediscovery")
+            else:
+                if dpg.does_item_exist(f"cfg_status_{name}"):
+                    dpg.set_value(f"cfg_status_{name}", "WRITE FAILED")
+                    dpg.configure_item(f"cfg_status_{name}", color=(239, 68, 68))
+
+    threading.Thread(target=push_config_thread, daemon=True, name="ConfigPusher").start()
 
 def _rebuild_table_columns():
     dpg.add_table_column(parent="fleet_table", label="Device Name",   width_fixed=True,  init_width_or_weight=160)
@@ -393,7 +569,7 @@ def _remove_device_row(name):
 # ------------------------------------------------------------------ #
 
 def update_ui(service):
-    global _known_devices, _known_devices_ota
+    global _known_devices, _known_devices_ota, _known_devices_config
 
     # 1 — MQTT status badge
     if service.mqtt_connected:
@@ -453,6 +629,24 @@ def update_ui(service):
         dangling_ota = {n for n in _known_devices_ota if not dpg.does_item_exist(f"ota_row_{n}")}
         _known_devices_ota = (current | _known_devices_ota) - dangling_ota
         _known_devices_ota = current.copy()
+
+        # Sync device rows in Config table
+        for name in current - _known_devices_config:
+            if dpg.does_item_exist("config_table"):
+                try:
+                    _create_config_row(name)
+                except Exception as e:
+                    service.log(f"[GUI] Error adding Config row for {name}: {e}")
+
+        for name in _known_devices_config - current:
+            try:
+                _remove_config_row(name)
+            except Exception as e:
+                service.log(f"[GUI] Error removing Config row for {name}: {e}")
+
+        dangling_cfg = {n for n in _known_devices_config if not dpg.does_item_exist(f"cfg_row_{n}")}
+        _known_devices_config = (current | _known_devices_config) - dangling_cfg
+        _known_devices_config = current.copy()
 
     # 2b — Live device count label
     n_dev = len(current)
@@ -537,6 +731,20 @@ def update_ui(service):
                 dpg.set_value(f"ota_progress_{name}", val)
                 dpg.configure_item(f"ota_progress_{name}", overlay=f"{dev.ota_progress}%")
 
+            # Update Config table cells
+            if dpg.does_item_exist(f"cfg_row_{name}"):
+                dpg.set_value(f"cfg_ip_{name}", dev.ip_address)
+                dpg.set_value(f"cfg_state_{name}", dev.state)
+                
+                # Color code device state
+                if age_sec > 20:
+                    state_color = (200, 100, 50)
+                elif dev.state == "STREAMING":
+                    state_color = (80, 210, 110)
+                else:
+                    state_color = (220, 175, 60)
+                dpg.configure_item(f"cfg_state_{name}", color=state_color)
+
         except Exception:
             pass  # Row may be mid-rebuild; skip silently
 
@@ -546,9 +754,11 @@ def update_ui(service):
 # ------------------------------------------------------------------ #
 
 def build_gui(service):
-    global _service, _font_bold, _known_devices
+    global _service, _font_bold, _known_devices, _known_devices_ota, _known_devices_config
     _service = service
     _known_devices = set()
+    _known_devices_ota = set()
+    _known_devices_config = set()
     service.log_callback = handle_log_line
 
     dpg.create_context()
@@ -645,6 +855,27 @@ def build_gui(service):
             dpg.add_theme_style(dpg.mvStyleVar_FrameRounding, 0, category=dpg.mvThemeCat_Core)
 
     dpg.bind_theme("global_theme")
+
+    # ---- Confirmation Popups ----
+    # OTA Confirmation
+    with dpg.window(label="Confirm OTA Update", modal=True, show=False, tag="ota_confirm_popup", no_resize=True, no_move=True):
+        dpg.add_text("Are you sure you want to flash the selected devices with the new firmware?")
+        dpg.add_spacer(height=8)
+        with dpg.group(horizontal=True):
+            dpg.add_button(label="Proceed", callback=_cb_start_ota_updates_confirmed, width=80)
+            if dpg.does_item_exist("green_btn_theme"):
+                dpg.bind_item_theme(dpg.last_item(), "green_btn_theme")
+            dpg.add_button(label="Cancel", callback=lambda: dpg.configure_item("ota_confirm_popup", show=False), width=80)
+
+    # Config Confirmation
+    with dpg.window(label="Confirm Config Write", modal=True, show=False, tag="config_confirm_popup", no_resize=True, no_move=True):
+        dpg.add_text("Are you sure you want to write the NVS configuration to the selected devices?")
+        dpg.add_spacer(height=8)
+        with dpg.group(horizontal=True):
+            dpg.add_button(label="Proceed", callback=_cb_write_configs_confirmed, width=80)
+            if dpg.does_item_exist("green_btn_theme"):
+                dpg.bind_item_theme(dpg.last_item(), "green_btn_theme")
+            dpg.add_button(label="Cancel", callback=lambda: dpg.configure_item("config_confirm_popup", show=False), width=80)
 
     # ---- Layout ----
     with dpg.window(tag="main", label="WVM Fleet Controller", no_scrollbar=True):
@@ -756,6 +987,56 @@ def build_gui(service):
                             dpg.add_table_column(parent="ota_table", label="State",         width_fixed=True,  init_width_or_weight=90)
                             dpg.add_table_column(parent="ota_table", label="OTA Progress",  width_fixed=True,  init_width_or_weight=200)
 
+            with dpg.tab(label="Config", tag="tab_config"):
+                with dpg.group(horizontal=True):
+                    # LEFT PANEL: Configuration Inputs / JSON
+                    with dpg.child_window(width=380, height=-200, border=True):
+                        dpg.add_text("NVS CONFIGURATION", color=(100, 200, 255))
+                        if _font_bold:
+                            dpg.bind_item_font(dpg.last_item(), _font_bold)
+                        dpg.add_spacer(height=8)
+                        
+                        dpg.add_text("Editable JSON Payload:", color=(160, 160, 160))
+                        default_json = '{\n  "ssid": "WINSDC-8",\n  "pass": "123456789",\n  "broker": "mqtt://192.168.137.1:1883",\n  "udp_ip": "192.168.137.1",\n  "udp_port": 12345,\n  "meas_int": 60,\n  "str_dur": 10,\n  "idle_to": 30\n}'
+                        dpg.add_input_text(multiline=True, tag="txt_config_json", width=-1, height=220, default_value=default_json)
+                        
+                        dpg.add_spacer(height=12)
+                        dpg.add_checkbox(label="Auto-reboot on write?", default_value=True, tag="chk_config_autoreboot")
+                            
+                        dpg.add_spacer(height=12)
+                        dpg.add_button(
+                            label="WRITE NVS CONFIG", tag="btn_write_config",
+                            callback=_cb_write_configs, width=-1, height=40
+                        )
+                        if dpg.does_item_exist("green_btn_theme"):
+                            dpg.bind_item_theme("btn_write_config", "green_btn_theme")
+
+                    # RIGHT PANEL: Target selection and write status
+                    with dpg.child_window(width=-1, height=-200, border=True):
+                        with dpg.group(horizontal=True):
+                            dpg.add_text("SELECT DEVICES FOR CONFIG", color=(100, 200, 255))
+                            if _font_bold:
+                                dpg.bind_item_font(dpg.last_item(), _font_bold)
+                            dpg.add_spacer(width=20)
+                            dpg.add_button(label="SELECT ALL", callback=_cb_config_select_all, width=90)
+                            dpg.add_button(label="CLEAR ALL", callback=_cb_config_clear_all, width=90)
+
+                        dpg.add_spacer(height=8)
+                        with dpg.table(
+                            tag="config_table",
+                            header_row=True,
+                            borders_innerH=True, borders_outerH=True,
+                            borders_innerV=True, borders_outerV=True,
+                            resizable=True,
+                            policy=dpg.mvTable_SizingFixedFit,
+                        ):
+                            dpg.add_table_column(parent="config_table", label="Select?",     width_fixed=True,  init_width_or_weight=65)
+                            dpg.add_table_column(parent="config_table", label="Device Name",   width_fixed=True,  init_width_or_weight=160)
+                            dpg.add_table_column(parent="config_table", label="IP Address",    width_fixed=True,  init_width_or_weight=130)
+                            dpg.add_table_column(parent="config_table", label="State",         width_fixed=True,  init_width_or_weight=90)
+                            dpg.add_table_column(parent="config_table", label="Config Status",  width_fixed=True,  init_width_or_weight=140)
+                            dpg.add_table_column(parent="config_table", label="Actions",       width_stretch=True, init_width_or_weight=0)
+ 
         dpg.add_spacer(height=4)
 
         # LOG CONSOLE

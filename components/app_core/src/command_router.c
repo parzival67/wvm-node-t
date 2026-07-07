@@ -7,6 +7,7 @@
 #include "mqtt_manager.h"
 #include "esp_log.h"
 #include "cJSON.h"
+#include "esp_system.h"
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -132,7 +133,13 @@ void command_router_dispatch(const char *payload, size_t len) {
                 ESP_LOGE(TAG, "OTA URL required");
             }
         }
-    } else {
+    }
+    // ---- REBOOT ----
+    else if (strcmp(start, "REBOOT") == 0) {
+        ESP_LOGI(TAG, "Reboot command received. Restarting system...");
+        esp_restart();
+    }
+    else {
         ESP_LOGE(TAG, "Unknown command: '%s'", start);
     }
 
