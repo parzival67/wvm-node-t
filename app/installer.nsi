@@ -9,7 +9,7 @@
 ; ===============================================
 
 Name "Wireless Vibration Monitor (WVM)"
-OutFile "WVM_Installer_v0.5.exe"
+OutFile "WVM_Installer_v0.6.exe"
 InstallDir "$PROGRAMFILES\WVM"
 RequestExecutionLevel admin
 
