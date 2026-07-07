@@ -22,9 +22,19 @@ _table_lock = threading.Lock()
 def _resource_path(relative_path):
     try:
         base = sys._MEIPASS
+        return os.path.join(base, relative_path)
     except AttributeError:
-        base = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-    return os.path.join(base, relative_path)
+        # Development mode path:
+        # If we are in app/src/fleet_monitor/gui.py, assets are in ../../assets
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        path_in_assets = os.path.abspath(os.path.join(base_dir, "..", "..", "assets", relative_path))
+        if os.path.exists(path_in_assets):
+            return path_in_assets
+        # Fallback to the original sibling "../" directory
+        path_sibling = os.path.abspath(os.path.join(base_dir, "..", relative_path))
+        if os.path.exists(path_sibling):
+            return path_sibling
+        return os.path.join(base_dir, relative_path)
 
 
 # ------------------------------------------------------------------ #

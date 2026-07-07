@@ -238,9 +238,19 @@ time_y_was_fixed = True  # To detect transition from fixed to free
 def resource_path(relative_path):
     try:
         base_path = sys._MEIPASS
+        return os.path.join(base_path, relative_path)
     except Exception:
-        base_path = os.path.abspath(".")
-    return os.path.join(base_path, relative_path)
+        # Development mode path:
+        # If we are in app/src/wvm_t.py, assets are in ../assets/
+        current_dir = os.path.dirname(os.path.abspath(__file__))
+        path_in_assets = os.path.abspath(os.path.join(current_dir, "..", "assets", relative_path))
+        if os.path.exists(path_in_assets):
+            return path_in_assets
+        # Sibling path fallback
+        path_sibling = os.path.abspath(os.path.join(current_dir, relative_path))
+        if os.path.exists(path_sibling):
+            return path_sibling
+        return os.path.join(os.path.abspath("."), relative_path)
 
 def detect_local_ip(target_ip):
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

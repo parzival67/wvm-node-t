@@ -1,12 +1,13 @@
 @echo off
-REM Complete build script for WVM Fleet Monitor (MQTT Test Client)
-REM This script will build the executable using PyInstaller
+cd /d "%~dp0\..\.."
+REM Complete build and packaging script for WVM Application
+REM This script will build the executable and create an installer
 
 setlocal enabledelayedexpansion
 
 echo.
 echo ================================================
-echo WVM Fleet Monitor - Build Script
+echo WVM Application - Build and Packaging Script
 echo ================================================
 echo.
 
@@ -33,7 +34,7 @@ if exist "venv\Scripts\python.exe" (
 )
 
 echo [1/5] Verifying dependencies...
-%PIP_EXE% list | findstr /i "pyinstaller dearpygui paho-mqtt" >nul
+%PIP_EXE% list | findstr /i "pyinstaller dearpygui scipy numpy" >nul
 if errorlevel 1 (
     echo WARNING: Some dependencies may be missing.
     echo Installing from requirements.txt...
@@ -48,16 +49,16 @@ echo [✓] Dependencies verified
 
 echo.
 echo [2/5] Cleaning previous build...
-if exist "dist\WVM_FleetMonitor" rmdir /s /q dist\WVM_FleetMonitor
-if exist "build\build_mqtt_client" rmdir /s /q build\build_mqtt_client
+if exist "dist" rmdir /s /q dist
+if exist "build" rmdir /s /q build
 echo [✓] Clean complete
 
 echo.
 echo [3/5] Building executable with PyInstaller...
-echo This may take 1-3 minutes...
+echo This may take 2-5 minutes...
 echo.
 
-%PYINSTALLER_EXE% --clean --noconfirm build_mqtt_client.spec
+%PYINSTALLER_EXE% --clean --noconfirm packaging\spec_files\build_wvm.spec
 
 if errorlevel 1 (
     echo ERROR: PyInstaller build failed!
@@ -68,17 +69,17 @@ echo [✓] Executable built successfully
 
 echo.
 echo [4/5] Verifying build output...
-if not exist "dist\WVM_FleetMonitor\WVM_FleetMonitor.exe" (
-    echo ERROR: Build output not found at dist\WVM_FleetMonitor\WVM_FleetMonitor.exe!
+if not exist "dist\WVM\WVM.exe" (
+    echo ERROR: Build output not found at dist\WVM\WVM.exe!
     pause
     exit /b 1
 )
 echo [✓] Build output verified
 
 echo.
-echo [5/5] Preparing packaging elements...
-if not exist "dist\WVM_FleetMonitor\setup_firewall_fleet.ps1" (
-    copy "setup_firewall_fleet.ps1" "dist\WVM_FleetMonitor\setup_firewall_fleet.ps1" >nul
+echo [5/5] Preparing installer package...
+if not exist "dist\WVM\setup_firewall.ps1" (
+    copy "packaging\firewall_rules\setup_firewall.ps1" "dist\WVM\setup_firewall.ps1"
     echo [✓] Firewall script copied
 )
 
@@ -87,18 +88,18 @@ echo ================================================
 echo BUILD COMPLETE!
 echo ================================================
 echo.
-echo Output location: %CD%\dist\WVM_FleetMonitor\
+echo Output location: %CD%\dist\WVM\
 echo.
 echo Next steps:
 echo 1. Install NSIS from: https://nsis.sourceforge.io/
-echo 2. Right-click installer_fleet_monitor.nsi and select "Compile NSIS Script"
-echo    OR use: "C:\Program Files (x86)\NSIS\makensis.exe" installer_fleet_monitor.nsi
+echo 2. Right-click packaging\nsis_installers\installer.nsi and select "Compile NSIS Script"
+echo    OR use: "C:\Program Files (x86)\NSIS\makensis.exe" packaging\nsis_installers\installer.nsi
 echo.
-echo 3. The installer will be created as: WVM_FleetMonitor_Installer_v0.6.exe
+echo 3. The installer will be created as: WVM_Installer_v1.0.exe
 echo 4. Run the installer with Administrator privileges
 echo.
 echo For manual testing:
-echo    cd dist\WVM_FleetMonitor
-echo    WVM_FleetMonitor.exe
+echo    cd dist\WVM
+echo    WVM.exe
 echo.
 pause

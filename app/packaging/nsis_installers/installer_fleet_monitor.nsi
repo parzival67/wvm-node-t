@@ -1,5 +1,5 @@
 ; NSIS Installer Script for WVM Fleet Monitor Application
-; Compile with: "C:\Program Files (x86)\NSIS\makensis.exe" installer_fleet_monitor.nsi
+; Compile with: "C:\Program Files (x86)\NSIS\makensis.exe" packaging\nsis_installers\installer_fleet_monitor.nsi
 
 !include "MUI2.nsh"
 !include "x64.nsh"
@@ -9,7 +9,7 @@
 ; ===============================================
 
 Name "WVM Fleet Monitor"
-OutFile "WVM_FleetMonitor_Installer_v0.1.exe"
+OutFile "..\..\WVM_FleetMonitor_Installer_v0.1.exe"
 InstallDir "$PROGRAMFILES\WVM_FleetMonitor"
 RequestExecutionLevel admin
 
@@ -29,7 +29,7 @@ Section "Install Application"
     SetOutPath "$INSTDIR"
     
     ; Extract all files from dist\WVM_FleetMonitor folder
-    File /r "dist\WVM_FleetMonitor\*.*"
+    File /r "..\..\dist\WVM_FleetMonitor\*.*"
     
     ; Create Start Menu shortcuts
     CreateDirectory "$SMPROGRAMS\WVM Fleet Monitor"
@@ -52,7 +52,7 @@ SectionEnd
 Section "Configure Firewall"
     ; Extract firewall script to temp location
     SetOutPath "$TEMP"
-    File "setup_firewall_fleet.ps1"
+    File "..\firewall_rules\setup_firewall_fleet.ps1"
     
     ; Run PowerShell script to add firewall rules
     DetailPrint "Configuring firewall rules..."

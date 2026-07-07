@@ -1,23 +1,20 @@
 # -*- mode: python ; coding: utf-8 -*-
-# PyInstaller spec file for WVM (Wireless Vibration Monitor)
-# Build command: pyinstaller build_wvm.spec
+# PyInstaller spec file for WVM Fleet Monitor (mqtt_test_client)
+# Build command: pyinstaller build_mqtt_client.spec
 
 block_cipher = None
 
 a = Analysis(
-    ['wvm_t.py'],
+    ['../../src/mqtt_test_client.py'],
     pathex=[],
     binaries=[],
     datas=[
-        ('fonts', 'fonts'),
+        ('../../assets/fonts', 'fonts'),
     ],
     hiddenimports=[
         'dearpygui',
-        'scipy',
-        'scipy.fftpack',
-        'scipy.signal',
-        'scipy.interpolate',
-        'numpy',
+        'paho.mqtt',
+        'paho.mqtt.client',
         'importlib.resources',
     ],
     hookspath=[],
@@ -28,6 +25,8 @@ a = Analysis(
         'PyQt5',
         'PySide6',
         'PIL',
+        'scipy',
+        'numpy',
     ],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,
@@ -41,19 +40,19 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name='WVM',
+    name='WVM_FleetMonitor',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
     upx=True,
     upx_exclude=[],
     runtime_tmpdir=None,
-    console=False,
+    console=True,
     disable_windowed_traceback=False,
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon='icon.ico',
+    icon='../../assets/icon.ico',
 )
 
 coll = COLLECT(
@@ -64,5 +63,5 @@ coll = COLLECT(
     strip=False,
     upx=True,
     upx_exclude=[],
-    name='WVM',
+    name='WVM_FleetMonitor',
 )

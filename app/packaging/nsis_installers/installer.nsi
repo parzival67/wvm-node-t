@@ -1,5 +1,5 @@
 ; NSIS Installer Script for WVM Application
-; Compile with: "C:\Program Files (x86)\NSIS\makensis.exe" installer.nsi
+; Compile with: "C:\Program Files (x86)\NSIS\makensis.exe" packaging\nsis_installers\installer.nsi
 
 !include "MUI2.nsh"
 !include "x64.nsh"
@@ -9,7 +9,7 @@
 ; ===============================================
 
 Name "Wireless Vibration Monitor (WVM)"
-OutFile "WVM_Installer_v0.6.exe"
+OutFile "..\..\WVM_Installer_v0.6.exe"
 InstallDir "$PROGRAMFILES\WVM"
 RequestExecutionLevel admin
 
@@ -29,7 +29,7 @@ Section "Install Application"
     SetOutPath "$INSTDIR"
     
     ; Extract all files from dist\WVM folder
-    File /r "dist\WVM\*.*"
+    File /r "..\..\dist\WVM\*.*"
     
     ; Create Start Menu shortcuts
     CreateDirectory "$SMPROGRAMS\WVM"
@@ -52,7 +52,7 @@ SectionEnd
 Section "Configure Firewall"
     ; Extract firewall script to temp location
     SetOutPath "$TEMP"
-    File "setup_firewall.ps1"
+    File "..\firewall_rules\setup_firewall.ps1"
     
     ; Run PowerShell script to add firewall rules
     DetailPrint "Configuring firewall rules..."
