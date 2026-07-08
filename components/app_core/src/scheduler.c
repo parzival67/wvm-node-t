@@ -45,6 +45,8 @@ static void scheduler_task(void *pvParameters) {
 }
 
 void scheduler_init(void) {
-    xTaskCreate(scheduler_task, "Scheduler", 4096, NULL, 3, NULL);
-    ESP_LOGI(TAG, "Scheduler subsystem initialized");
+    // Disabled to prevent automatic scheduled streaming from starting/stopping devices without user commands (e.g., due to cached NVS settings).
+    // If periodic measurements are needed in the future, uncomment the line below.
+    // xTaskCreate(scheduler_task, "Scheduler", 4096, NULL, 3, NULL);
+    ESP_LOGI(TAG, "Scheduler subsystem initialized (periodic task disabled)");
 }

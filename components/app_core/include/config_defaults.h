@@ -35,7 +35,7 @@
 // Periodic streaming settings (0 = disabled, run strictly by START/STOP
 // commands)
 #define DEFAULT_MEASUREMENT_INTERVAL_SEC 0
-#define DEFAULT_STREAM_DURATION_SEC 10
+#define DEFAULT_STREAM_DURATION_SEC 0
 
 // ===============================================
 // HARDWARE SETTINGS
