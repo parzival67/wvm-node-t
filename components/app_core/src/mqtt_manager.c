@@ -109,6 +109,8 @@ void mqtt_manager_init(void) {
 
   esp_mqtt_client_config_t mqtt_cfg = {
       .broker.address.uri = g_device_config.mqtt_broker_url,
+      .credentials.username = g_device_config.mqtt_user,
+      .credentials.authentication.password = g_device_config.mqtt_pass,
   };
 
   mqtt_client = esp_mqtt_client_init(&mqtt_cfg);

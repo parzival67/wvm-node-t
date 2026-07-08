@@ -12,10 +12,13 @@ class WVMService:
     RECONNECT_DELAY_SEC = 5
     STALE_CHECK_INTERVAL_SEC = 10
 
-    def __init__(self, broker_ip="192.168.137.1", broker_port=1883, base_udp_port=12345):
+    def __init__(self, broker_ip="192.168.137.1", broker_port=1883, base_udp_port=12345, mqtt_user="", mqtt_pass=""):
         self.broker_ip = broker_ip
         self.broker_port = broker_port
         self.base_udp_port = base_udp_port
+        self.mqtt_user = mqtt_user
+        self.mqtt_pass = mqtt_pass
+        self.mqtt_auth_failed = False
         self.next_udp_port = base_udp_port
 
         self.devices = {}          # name -> WVMDevice
@@ -164,10 +167,13 @@ class WVMService:
         client.on_connect    = self._on_connect
         client.on_disconnect = self._on_disconnect
         client.on_message    = self._on_message
+        if self.mqtt_user or self.mqtt_pass:
+            client.username_pw_set(self.mqtt_user, self.mqtt_pass)
         return client
 
     def _connect_mqtt(self):
         self._disconnect_mqtt()
+        self.mqtt_auth_failed = False
         try:
             self._client = self._build_client()
             self._client.connect(self.broker_ip, self.broker_port, keepalive=60)
@@ -214,8 +220,13 @@ class WVMService:
             client.subscribe("wvm/+/status", qos=0)
             self.log("Subscribed to wvm/+/status (wildcard)")
         else:
-            self.log(f"MQTT connection refused (code {code}). Will retry.")
-            self._schedule_reconnect()
+            if code in (4, 5, 134, 135):
+                self.mqtt_auth_failed = True
+                self.log(f"MQTT connection refused (code {code}): Bad username or password. Aborting connection.")
+                self.stop()
+            else:
+                self.log(f"MQTT connection refused (code {code}). Will retry.")
+                self._schedule_reconnect()
 
     def _on_disconnect(self, client, userdata, *args, **kwargs):
         # Support both paho-mqtt v1 (3 args: client, userdata, rc)

@@ -37,8 +37,7 @@ def main():
         import dearpygui.dearpygui as dpg
         
         service.log("=== INITIALIZING FLEET MONITOR GUI ===")
-        # Pre-connect the background service
-        service.start()
+        # Start app in disconnected state (user connects manually)
         
         # Initialize and build GUI window layout
         build_gui(service)

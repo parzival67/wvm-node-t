@@ -6,8 +6,8 @@ import secrets
 import dearpygui.dearpygui as dpg
 
 # Hardcoded Access Credentials Default Seeding
-AUTH_USER = "SMPM"
-AUTH_PASS = "SMPM-SDC"
+AUTH_USER = "CMTI"
+AUTH_PASS = "SMPM"
 
 DB_FILE = os.path.abspath(os.path.join(os.path.dirname(__file__), "users.db"))
 _service = None
