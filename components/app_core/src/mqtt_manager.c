@@ -7,6 +7,8 @@
 #include "mqtt_client.h"
 #include "nvs_config.h"
 #include "wifi_manager.h"
+#include "acquisition.h"
+
 #include <stdio.h>
 #include <string.h>
 
@@ -63,9 +65,16 @@ void mqtt_manager_publish_status(const char *state, int rssi) {
   char ip_str[32] = "0.0.0.0";
   wifi_manager_get_ip_str(ip_str, sizeof(ip_str));
 
-  char json_payload[160];
+  uint16_t port = 0;
+  if (strcmp(state, "STREAMING") == 0) {
+    port = acquisition_get_active_port();
+  } else {
+    port = g_device_config.udp_port;
+  }
+
+  char json_payload[200];
   snprintf(json_payload, sizeof(json_payload),
-           "{\"state\":\"%s\",\"rssi\":%d,\"ip\":\"%s\"}", state, rssi, ip_str);
+           "{\"state\":\"%s\",\"rssi\":%d,\"ip\":\"%s\",\"port\":%d}", state, rssi, ip_str, port);
   esp_mqtt_client_publish(mqtt_client, topic_status, json_payload, 0, 1, 0);
   ESP_LOGD(TAG, "Published status: %s", json_payload);
 }
