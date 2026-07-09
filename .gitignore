@@ -271,7 +271,7 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
-.csv
-.exe
+*.csv
+*.exe
 
 .vscode
