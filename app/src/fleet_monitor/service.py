@@ -342,12 +342,8 @@ class WVMService:
             except Exception:
                 pass
 
-        ok, msg = dev.start_streaming()
-        if ok:
-            self.log(f"[{device_name}] {msg}")
-            self.publish_cmd(device_name, f"START {resolved_local_ip}:{dev.udp_port}")
-        else:
-            self.log(f"[!] [{device_name}] UDP bind failed: {msg}")
+        self.log(f"[{device_name}] Sending start command targeting port {dev.udp_port}")
+        self.publish_cmd(device_name, f"START {resolved_local_ip}:{dev.udp_port}")
 
     def send_stop(self, device_name):
         with self.devices_lock:

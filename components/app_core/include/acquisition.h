@@ -39,5 +39,7 @@ acq_self_test_result_t acquisition_perform_self_test(void);
 acq_calibration_result_t acquisition_perform_calibration(void);
 uint32_t acquisition_get_overrun_count(void);
 uint64_t acquisition_get_last_activity_us(void);
+uint16_t acquisition_get_active_port(void);
 
 #endif // ACQUISITION_H
+

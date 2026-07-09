@@ -545,3 +545,8 @@ static int fs_to_int(iis3dwb_fs_xl_t fs) {
         default:          return 0;
     }
 }
+
+uint16_t acquisition_get_active_port(void) {
+    return ntohs(g_udp_dest.sin_port);
+}
+
