@@ -23,6 +23,7 @@
 // MQTT CONFIGURATION
 // ===============================================
 #define DEFAULT_MQTT_BROKER_URL "mqtt://192.168.137.1:1883"
+#define DEFAULT_PASSKEY "SMPM"
 #define MQTT_TOPIC_COMMAND_TEMPLATE "wvm/%s/command"
 #define MQTT_TOPIC_STATUS_TEMPLATE "wvm/%s/status"
 #define MQTT_TOPIC_CONFIG_TEMPLATE "wvm/%s/config"

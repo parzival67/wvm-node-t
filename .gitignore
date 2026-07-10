@@ -275,3 +275,7 @@ __marimo__/
 *.exe
 
 .vscode
+
+
+# Ignored due to PassKey
+config_defaults.h 
