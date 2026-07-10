@@ -6,6 +6,7 @@ IIS3DWB Live Monitor + FFT Analytics - FINAL FULLY WORKING VERSION
 - All previous bugs fixed
 """
 
+# pyrefly: ignore [missing-import]
 import dearpygui.dearpygui as dpg
 import socket
 import struct
@@ -222,6 +223,7 @@ fft_settings = {
     "fft_avg": True,
     "fft_avg_alpha": 0.8,
     "overlap": "75%",
+    "amplitude_mode": "RMS",   # "Peak" = 0-pk amplitude, "RMS" = divide by sqrt(2)
 }
 
 last_t_plot = []
@@ -750,36 +752,20 @@ def find_peaks_in_spectrum(freqs, mags, num_peaks=5, threshold=0.1):
     peaks = []
     for idx in top_indices:
         k = peak_indices[idx]
-        if 0 < k < len(mags) - 1:
-            y_k = mags[k]
-            y_left = mags[k-1]
-            y_right = mags[k+1]
-            denom = 2 * y_k - y_left - y_right
-            if denom != 0:
-                delta = 0.5 * (y_right - y_left) / denom
-                delta = max(-0.5, min(0.5, delta))
-                df = freqs[k] - freqs[k-1] if k > 0 else (freqs[1] - freqs[0] if len(freqs) > 1 else 1.0)
-                freq_interp = freqs[k] + delta * df
-                mag_interp = y_k - 0.25 * (y_left - y_right) * delta
-            else:
-                freq_interp = freqs[k]
-                mag_interp = y_k
-        else:
-            freq_interp = freqs[k]
-            mag_interp = mags[k]
-        peaks.append((freq_interp, mag_interp))
+        peaks.append((freqs[k], mags[k]))
         
     return sorted(peaks, key=lambda x: x[0])
 
 def compute_signal_metrics(data):
     if len(data) < 2: return {"rms": 0.0, "crest": 0.0, "kurtosis": 0.0}
     arr = np.array(data)
+    # Detrend: remove DC (gravity) component so metrics reflect vibration only
+    arr = arr - np.mean(arr)
     rms = np.sqrt(np.mean(arr**2))
     peak = np.max(np.abs(arr))
     crest = peak / rms if rms > 0 else 0.0
-    mean = np.mean(arr)
     std = np.std(arr)
-    kurt = np.mean(((arr - mean) / std) ** 4) - 3.0 if std > 0 else 0.0
+    kurt = np.mean((arr / std) ** 4) - 3.0 if std > 0 else 0.0
     return {"rms": float(rms), "crest": float(crest), "kurtosis": float(kurt)}
 
 def compute_velocity_block(accel_block, fs):
@@ -882,6 +868,7 @@ def analysis_thread():
                 fft_avg = fft_settings.get("fft_avg", True)
                 alpha = fft_settings.get("fft_avg_alpha", 0.8)
                 overlap_str = fft_settings.get("overlap", "75%")
+                amplitude_mode = fft_settings.get("amplitude_mode", "RMS")
 
             try:
                 overlap_pct = float(overlap_str.replace("%", "")) / 100.0
@@ -979,6 +966,9 @@ def analysis_thread():
                     band_mask = (freqs_full >= fmin) & (freqs_full <= fmax)
                     freqs = freqs_full[band_mask]
                     mags_display_raw = mags_full[band_mask]
+                    # Convert peak → RMS if requested
+                    if amplitude_mode == "RMS":
+                        mags_display_raw = mags_display_raw / np.sqrt(2.0)
                 else:
                     detrended = block - np.mean(block)
                     win = get_window_func(window_name, nfft)
@@ -986,7 +976,10 @@ def analysis_thread():
                     spec = np.fft.rfft(windowed)
                     freqs = np.fft.rfftfreq(nfft, DT)
                     win_sum = np.sum(win)
+                    # Compute peak (0-pk) amplitudes; convert to RMS if requested
                     mags = np.abs(spec) * (2.0 / win_sum) if win_sum > 0 else np.abs(spec) / nfft
+                    if amplitude_mode == "RMS":
+                        mags = mags / np.sqrt(2.0)
                     # For standard FFT: zero out-of-band magnitudes for display
                     mask = (freqs >= fmin) & (freqs <= fmax)
                     mags_display_raw = mags.copy()
@@ -1097,7 +1090,7 @@ def axis_to_pixel(val, amin, amax, log):
 # GUI SETUP
 # ===============================================
 dpg.create_context()
-dpg.create_viewport(title="Wireless Vibration Monitor v0.5", width=1600, height=920, resizable=True)
+dpg.create_viewport(title="Wireless Vibration Monitor v0.7", width=1600, height=920, resizable=True)
 
 font_regular_path = resource_path(os.path.join("fonts", "JetBrainsMono-Regular.ttf"))
 font_bold_path = resource_path(os.path.join("fonts", "JetBrainsMono-Bold.ttf"))
@@ -1160,17 +1153,39 @@ with dpg.theme(tag="red_plus_theme"):
 
 with dpg.theme(tag="green_btn_theme"):
     with dpg.theme_component(dpg.mvButton):
-        dpg.add_theme_color(dpg.mvThemeCol_Button, (25, 120, 60))
-        dpg.add_theme_color(dpg.mvThemeCol_ButtonHovered, (35, 150, 75))
-        dpg.add_theme_color(dpg.mvThemeCol_ButtonActive, (15, 95, 48))
+        dpg.add_theme_color(dpg.mvThemeCol_Button, (40, 60, 75))
+        dpg.add_theme_color(dpg.mvThemeCol_ButtonHovered, (50, 75, 95))
+        dpg.add_theme_color(dpg.mvThemeCol_ButtonActive, (30, 45, 55))
 
 with dpg.theme(tag="red_btn_theme"):
     with dpg.theme_component(dpg.mvButton):
-        dpg.add_theme_color(dpg.mvThemeCol_Button, (160, 38, 38))
-        dpg.add_theme_color(dpg.mvThemeCol_ButtonHovered, (190, 50, 50))
-        dpg.add_theme_color(dpg.mvThemeCol_ButtonActive, (130, 28, 28))
+        dpg.add_theme_color(dpg.mvThemeCol_Button, (45, 45, 45))
+        dpg.add_theme_color(dpg.mvThemeCol_ButtonHovered, (60, 60, 60))
+        dpg.add_theme_color(dpg.mvThemeCol_ButtonActive, (30, 30, 30))
 
 dpg.bind_theme("sci")
+
+def trigger_calibration():
+    if running:
+        update_status("✗ Stop stream before running calibration", (255, 100, 100))
+        return
+    update_status("Calibrating sensor...", (255, 180, 100))
+    resp = send_command("CALIBRATE")
+    if resp:
+        update_status("✓ Calibration triggered successfully", (100, 255, 100))
+    else:
+        update_status("✗ Failed to send CALIBRATE command", (255, 100, 100))
+
+def trigger_self_test():
+    if running:
+        update_status("✗ Stop stream before running self-test", (255, 100, 100))
+        return
+    update_status("Running sensor self-test...", (255, 180, 100))
+    resp = send_command("SELF_TEST")
+    if resp:
+        update_status("✓ Self-test triggered successfully", (100, 255, 100))
+    else:
+        update_status("✗ Failed to send SELF_TEST command", (255, 100, 100))
 
 def apply_fft_config():
     with analysis_lock:
@@ -1199,6 +1214,22 @@ def apply_fft_config():
         fft_settings["fft_avg"] = dpg.get_value("cfg_fft_avg")
         fft_settings["fft_avg_alpha"] = dpg.get_value("cfg_fft_avg_alpha")
         fft_settings["overlap"] = dpg.get_value("cfg_fft_overlap")
+        fft_settings["amplitude_mode"] = dpg.get_value("cfg_amplitude_mode")
+        # Update peaks table column header and FFT Y-axis label to reflect current amplitude unit
+        if fft_settings["amplitude_mode"] == "RMS":
+            unit_label = "Mag (g rms)"
+            y_axis_label = "Magnitude (g rms)"
+        else:
+            unit_label = "Mag (g pk)"
+            y_axis_label = "Magnitude (g pk)"
+        try:
+            dpg.configure_item("peaks_col_mag", label=unit_label)
+        except Exception:
+            pass
+        try:
+            dpg.configure_item("fft_y", label=y_axis_label)
+        except Exception:
+            pass
 
 def freq_min_slider_changed(sender, value):
     try:
@@ -1237,6 +1268,28 @@ def time_autoscale_changed(sender, value):
         # Disable/enable limits input boxes dynamically based on Time Autoscale
         dpg.configure_item("time_ymin_input", enabled=not value)
         dpg.configure_item("time_ymax_input", enabled=not value)
+        if not value:
+            fs_val = float(CURRENT_FS)
+            padding = 1.0
+            dpg.set_value("time_ymin_input", -fs_val - padding)
+            dpg.set_value("time_ymax_input", fs_val + padding)
+    except Exception:
+        pass
+
+def fft_autoscale_y_changed(sender, value):
+    try:
+        # Disable/enable limits input boxes dynamically based on FFT Y Autoscale
+        dpg.configure_item("fft_ymin_input", enabled=not value)
+        dpg.configure_item("fft_ymax_input", enabled=not value)
+    except Exception:
+        pass
+
+def toggle_time_series(sender, value):
+    """Show or hide the time series plot, expanding the FFT to fill the space."""
+    try:
+        dpg.configure_item("time_child", show=value)
+        # When time series is hidden, FFT takes full height; when shown, restore split
+        dpg.configure_item("fft_child", height=-1 if not value else -300)
     except Exception:
         pass
 
@@ -1250,25 +1303,25 @@ with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
                     dpg.bind_item_font("conn_params_children_group", font_default)
                     dpg.add_spacer(height=2)
                     
-                    # Active WVM Device
-                    dpg.add_combo([], label="Devices", tag="device_dropdown", callback=device_selected, width=240)
+                    # MQTT Broker Settings
                     with dpg.group(horizontal=True):
-                        dpg.add_text("Device IP:", color=(150, 150, 150))
-                        dpg.add_text(default_value=ESP_CONTROL_IP, tag="ip_input", color=(162, 222, 255))
-                        dpg.add_spacer(width=20)
-                        dpg.add_button(label="TEST CONN", width=90, callback=test_connection)
+                        dpg.add_text("Broker IP:", color=(150, 150, 150))
+                        dpg.add_input_text(default_value=MQTT_BROKER, tag="mqtt_broker_input", width=135)
+                        dpg.add_input_int(default_value=MQTT_PORT, tag="mqtt_port_input", width=50, step=0, label="")
+                        # dpg.add_spacer(width=5)
+                        dpg.add_button(label="CONN", width=65, callback=reconnect_mqtt_callback)
                     
                     dpg.add_spacer(height=2)
                     dpg.add_separator()
                     dpg.add_spacer(height=2)
                     
-                    # MQTT Broker Settings
+                    # Active WVM Device
+                    dpg.add_combo([], label="Devices", tag="device_dropdown", callback=device_selected, width=260)
                     with dpg.group(horizontal=True):
-                        dpg.add_text("Broker IP:", color=(150, 150, 150))
-                        dpg.add_input_text(default_value=MQTT_BROKER, tag="mqtt_broker_input", width=105)
-                        dpg.add_input_int(default_value=MQTT_PORT, tag="mqtt_port_input", width=45, step=0, label="")
-                        dpg.add_spacer(width=5)
-                        dpg.add_button(label="CONN", width=55, callback=reconnect_mqtt_callback)
+                        dpg.add_text("Device IP:", color=(150, 150, 150))
+                        dpg.add_text(default_value=ESP_CONTROL_IP, tag="ip_input", color=(162, 222, 255))
+                        dpg.add_spacer(width=10)
+                        dpg.add_button(label="TEST CONN", width=90, callback=test_connection)
                     
                     dpg.add_spacer(height=2)
                     dpg.add_separator()
@@ -1276,8 +1329,15 @@ with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
                     
                     # Streaming Controls
                     with dpg.group(horizontal=True):
-                        dpg.add_button(label="START STREAM", tag="btn_start", width=155, height=24, callback=start_streaming)
-                        dpg.add_button(label="STOP STREAM", tag="btn_stop", width=155, height=24, callback=stop_streaming)
+                        dpg.add_button(label="START STREAM", tag="btn_start", width=168, height=24, callback=start_streaming)
+                        dpg.add_button(label="STOP STREAM", tag="btn_stop", width=168, height=24, callback=stop_streaming)
+                    
+                    dpg.add_checkbox(label="Advanced Settings", default_value=False, callback=lambda s, a: dpg.configure_item("group_diagnostics", show=a), tag="cfg_show_diagnostics")
+                    
+                    # Diagnostics / Calibration
+                    with dpg.group(horizontal=True, tag="group_diagnostics", show=False):
+                        dpg.add_button(label="CALIBRATE SENSOR", tag="btn_calibrate", width=168, height=24, callback=trigger_calibration)
+                        dpg.add_button(label="RUN SELF TEST", tag="btn_self_test", width=168, height=24, callback=trigger_self_test)
                     
                     dpg.add_spacer(height=4)
                     
@@ -1319,28 +1379,36 @@ with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
 
             with dpg.group(horizontal=True):
                 dpg.add_text("FFT Y-Scale:", color=(180,180,180))
-                dpg.add_radio_button(["Log", "Linear"], default_value="Log", horizontal=True, tag="fft_yscale_radio")
+                dpg.add_radio_button(["Log", "Linear"], default_value="Linear", horizontal=True, tag="fft_yscale_radio")
 
             with dpg.group(horizontal=True):
                 dpg.add_text("FFT X-Scale:", color=(180,180,180))
-                dpg.add_radio_button(["Log", "Linear"], default_value="Log", horizontal=True, tag="fft_xscale_radio")
+                dpg.add_radio_button(["Log", "Linear"], default_value="Linear", horizontal=True, tag="fft_xscale_radio")
 
             with dpg.group(horizontal=True):
-                dpg.add_checkbox(label="FFT Fixed Axes", default_value=True, tag="cfg_fft_fixed_axes")
+                dpg.add_checkbox(label="FFT Autoscale Y", default_value=False, tag="fft_autoscale_y", callback=fft_autoscale_y_changed)
+                dpg.add_spacer(width=15)
+                dpg.add_checkbox(label="Show Time Series", default_value=True, tag="show_time_series", callback=toggle_time_series)
+
+            with dpg.group(horizontal=True, tag="fft_limits_group"):
+                dpg.add_text("min:")
+                dpg.add_input_float(default_value=0.0001, format="%.4f", width=110, tag="fft_ymin_input", enabled=True)
+                dpg.add_text("max:")
+                dpg.add_input_float(default_value=5.0, format="%.4f", width=110, tag="fft_ymax_input", enabled=True)
 
             dpg.add_spacer(height=5)
             with dpg.group(horizontal=True):
-                dpg.add_checkbox(label="Time Autoscale", default_value=True, tag="time_autoscale", callback=time_autoscale_changed)
+                dpg.add_checkbox(label="Time Autoscale", default_value=False, tag="time_autoscale", callback=time_autoscale_changed)
                 dpg.add_spacer(width=10)
                 dpg.add_text("Window:", color=(180,180,180))
-                dpg.add_slider_float(default_value=VIEW_WINDOW, min_value=0.1, max_value=5.0, width=100, tag="time_window_slider", format="%.1fs")
+                dpg.add_slider_float(default_value=VIEW_WINDOW, min_value=0.01, max_value=5.0, width=100, tag="time_window_slider", format="%.1fs")
 
             with dpg.group(horizontal=True, tag="time_limits_group"):
                 dpg.add_text("min:")
-                dpg.add_input_float(default_value=-5.0, width=100, tag="time_ymin_input")
+                dpg.add_input_float(default_value=-5.0, format="%.2f", width=100, tag="time_ymin_input")
                 dpg.add_spacer(width=10)
                 dpg.add_text("max:")
-                dpg.add_input_float(default_value=5.0, width=100, tag="time_ymax_input")
+                dpg.add_input_float(default_value=5.0, format="%.2f", width=100, tag="time_ymax_input")
 
             dpg.add_spacer(height=2)
             dpg.add_separator()
@@ -1362,9 +1430,19 @@ with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
                             label="Overlap", width=70, tag="cfg_fft_overlap")
             
             with dpg.group(horizontal=True):
-                dpg.add_checkbox(label="FFT Avg", default_value=True, tag="cfg_fft_avg")
+                dpg.add_checkbox(label="FFT Avg", default_value=False, tag="cfg_fft_avg")
                 dpg.add_spacer(width=5)
                 dpg.add_slider_float(label="Alpha", min_value=0.0, max_value=0.95, default_value=0.8, tag="cfg_fft_avg_alpha", width=120)
+
+            with dpg.group(horizontal=True):
+                dpg.add_text("Amplitude:", color=(180,180,180))
+                dpg.add_radio_button(
+                    ["RMS", "Peak"],
+                    default_value="RMS",
+                    horizontal=True,
+                    tag="cfg_amplitude_mode",
+                    callback=lambda s, a: apply_fft_config()
+                )
 
             dpg.add_spacer(height=5)
             with dpg.group(horizontal=True):
@@ -1391,7 +1469,7 @@ with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
             with dpg.table(tag="peaks_table", header_row=True, borders_innerH=True, borders_outerH=True, borders_innerV=True, borders_outerV=True, height=120):
                 dpg.add_table_column(label="#", width_fixed=True, init_width_or_weight=30)
                 dpg.add_table_column(label="Frequency (Hz)", width_fixed=True, init_width_or_weight=120)
-                dpg.add_table_column(label="Magnitude (g)", width_fixed=True, init_width_or_weight=90)
+                dpg.add_table_column(label="Mag (g rms)", width_fixed=True, init_width_or_weight=100, tag="peaks_col_mag")
                 
                 # Pre-create 10 static table rows for ultra-high performance
                 for i in range(1, 11):
@@ -1416,7 +1494,7 @@ with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
                 dpg.add_table_column(label="Value", width_fixed=True, init_width_or_weight=130)
                 
                 with dpg.table_row():
-                    dpg.add_text("RMS (g)")
+                    dpg.add_text("RMS (g)", tag="metric_rms_label")
                     dpg.add_text("0.000000", tag="metric_rms_val")
                 with dpg.table_row():
                     dpg.add_text("RMS (mm/s)")
@@ -1451,11 +1529,11 @@ with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
                 dpg.add_button(label="TS CSV", tag="btn_export_ts", width=120)
 
         with dpg.child_window(autosize_x=True, height=-25):
-            with dpg.child_window(height=-300):
+            with dpg.child_window(height=-300, tag="fft_child"):
                 with dpg.plot(label="", height=-1, width=-1, tag="fft_plot", no_mouse_pos=True):
                     dpg.add_plot_legend()
-                    dpg.add_plot_axis(dpg.mvXAxis, label="Frequency (Hz)", tag="fft_x", scale=dpg.mvPlotScale_Log10)
-                    with dpg.plot_axis(dpg.mvYAxis, label="Magnitude (g)", tag="fft_y", scale=dpg.mvPlotScale_Log10):
+                    dpg.add_plot_axis(dpg.mvXAxis, label="Frequency (Hz)", tag="fft_x", scale=dpg.mvPlotScale_Linear)
+                    with dpg.plot_axis(dpg.mvYAxis, label="Magnitude (g rms)", tag="fft_y", scale=dpg.mvPlotScale_Linear):
                         dpg.add_line_series([], [], tag="fft_line", label="FFT")
                         dpg.add_scatter_series([], [], tag="peak_markers", label="Peaks")
                         # Pre-created crosshair lines inside the plot
@@ -1464,7 +1542,7 @@ with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
                         # Red plus marker at the intersection
                         dpg.add_scatter_series([], [], tag="fft_intersection", parent="fft_y")
 
-            with dpg.child_window(height=-1):
+            with dpg.child_window(height=-1, tag="time_child"):
                 with dpg.plot(label="", height=-1, width=-1, tag="time_plot"):
                     dpg.add_plot_legend()
                     dpg.add_plot_axis(dpg.mvXAxis, label="Time (s)", tag="time_x")
@@ -1476,9 +1554,14 @@ with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
                         # Red plus marker at the intersection
                         dpg.add_scatter_series([], [], tag="time_intersection", parent="time_y")
 
-    with dpg.group(horizontal=True):
-        dpg.add_text(">", color=(255,255,255))
-        dpg.add_text("Ready", tag="status_text", color=(255,180,100))
+    with dpg.table(header_row=False, borders_innerH=False, borders_outerH=False, borders_innerV=False, borders_outerV=False):
+        dpg.add_table_column(width_stretch=True)
+        dpg.add_table_column(width_fixed=True, init_width_or_weight=100)
+        with dpg.table_row():
+            with dpg.group(horizontal=True):
+                dpg.add_text(">", color=(255,255,255))
+                dpg.add_text("Ready", tag="status_text", color=(255,180,100))
+            dpg.add_text("FPS: --", tag="status_fps", color=(100, 200, 255))
 
 dpg.setup_dearpygui()
 dpg.show_viewport()
@@ -1593,6 +1676,8 @@ while dpg.is_dearpygui_running():
     
     if now - last_config_update > 0.5:
         apply_fft_config()
+        if dpg.does_item_exist("status_fps"):
+            dpg.set_value("status_fps", f"FPS: {dpg.get_frame_rate()}")
         last_config_update = now
 
     if now - last_devices_update > 1.0:
@@ -1613,7 +1698,6 @@ while dpg.is_dearpygui_running():
 
     selected_axis = dpg.get_value('cfg_axis')
     data_src = x_data if selected_axis == "X" else (y_data if selected_axis == "Y" else z_data)
-    fixed_axes = dpg.get_value("cfg_fft_fixed_axes") if dpg.does_item_exist("cfg_fft_fixed_axes") else True
 
     if dpg.does_item_exist("lost_packets_txt"):
         dpg.set_value("lost_packets_txt", str(lost_packets_counter))
@@ -1631,8 +1715,9 @@ while dpg.is_dearpygui_running():
 
 
 
-    # Time Plot Update
-    if now - last_plot_update >= 0.025:
+    # Time Plot Update (skipped entirely when hidden to save CPU)
+    time_series_visible = dpg.get_value("show_time_series") if dpg.does_item_exist("show_time_series") else True
+    if time_series_visible and now - last_plot_update >= 0.025:
         # Read dynamic view window from the slider
         view_window = dpg.get_value("time_window_slider") if dpg.does_item_exist("time_window_slider") else VIEW_WINDOW
         with data_lock:
@@ -1652,12 +1737,10 @@ while dpg.is_dearpygui_running():
 
                 t_end = last_t_plot[-1]
                 
-                # Snap rolling (stepped scrolling): X-axis limits advance in steps of 10% of the window size.
-                # This keeps the plot grid lines completely stationary most of the time, eliminating motion sickness.
-                step_size = max(0.02, view_window / 10.0)
-                t_end_aligned = np.ceil(t_end / step_size) * step_size
-                t_start_aligned = t_end_aligned - view_window
-                dpg.set_axis_limits("time_x", t_start_aligned, t_end_aligned)
+                # Continuous scrolling: pins latest data point to the right edge once buffer is full
+                t_start = max(0.0, t_end - view_window)
+                t_end_val = max(view_window, t_end)
+                dpg.set_axis_limits("time_x", t_start, t_end_val)
 
                 time_autoscale = dpg.get_value("time_autoscale")
                 if time_autoscale:
@@ -1678,20 +1761,33 @@ while dpg.is_dearpygui_running():
                     smoothed_ymax = smoothed_ymax + alpha * (target_ymax - smoothed_ymax)
 
                     dpg.set_axis_limits("time_y", smoothed_ymin, smoothed_ymax)
+                else:
+                    # Custom user limits (modified via GUI inputs, following current standard by default)
+                    try:
+                        ymin_val = float(dpg.get_value("time_ymin_input"))
+                        ymax_val = float(dpg.get_value("time_ymax_input"))
+                        if ymin_val < ymax_val:
+                            dpg.set_axis_limits("time_y", ymin_val, ymax_val)
+                        else:
+                            # Fallback to current standard if inputs are invalid
+                            fs_val = float(CURRENT_FS)
+                            dpg.set_axis_limits("time_y", -fs_val - 1.0, fs_val + 1.0)
+                    except Exception:
+                        fs_val = float(CURRENT_FS)
+                        dpg.set_axis_limits("time_y", -fs_val - 1.0, fs_val + 1.0)
             else:
-                # Custom user limits (modified via GUI inputs, following current standard by default)
+                # Custom user limits fallback when last_t_plot is empty
                 try:
                     ymin_val = float(dpg.get_value("time_ymin_input"))
                     ymax_val = float(dpg.get_value("time_ymax_input"))
                     if ymin_val < ymax_val:
                         dpg.set_axis_limits("time_y", ymin_val, ymax_val)
                     else:
-                        # Fallback to current standard if inputs are invalid
                         fs_val = float(CURRENT_FS)
-                        dpg.set_axis_limits("time_y", -fs_val - 1, fs_val + 1)
+                        dpg.set_axis_limits("time_y", -fs_val - 1.0, fs_val + 1.0)
                 except Exception:
                     fs_val = float(CURRENT_FS)
-                    dpg.set_axis_limits("time_y", -fs_val - 1, fs_val + 1)
+                    dpg.set_axis_limits("time_y", -fs_val - 1.0, fs_val + 1.0)
 
     # FFT Update
     with analysis_lock:
@@ -1721,31 +1817,6 @@ while dpg.is_dearpygui_running():
             f_plot = freqs[mask] if np.any(mask) else freqs
             m_plot = mags[mask] if np.any(mask) else mags
 
-        # Min-max envelope downsampling to preserve visual peaks
-        if len(f_plot) > PLOT_POINT_BUDGET:
-            n_bins = PLOT_POINT_BUDGET // 2
-            f_arr = np.array(f_plot)
-            m_arr = np.array(m_plot)
-            bin_edges = np.linspace(0, len(f_arr), n_bins + 1, dtype=int)
-            f_out = []
-            m_out = []
-            for b in range(n_bins):
-                s, e = bin_edges[b], bin_edges[b + 1]
-                if s >= e:
-                    continue
-                seg_m = m_arr[s:e]
-                seg_f = f_arr[s:e]
-                imin = np.argmin(seg_m)
-                imax = np.argmax(seg_m)
-                if imin <= imax:
-                    f_out.extend([seg_f[imin], seg_f[imax]])
-                    m_out.extend([seg_m[imin], seg_m[imax]])
-                else:
-                    f_out.extend([seg_f[imax], seg_f[imin]])
-                    m_out.extend([seg_m[imax], seg_m[imin]])
-            f_plot = np.array(f_out)
-            m_plot = np.array(m_out)
-
         last_f_plot = f_plot
         last_m_plot = m_plot
         dpg.set_value("fft_line", [f_plot.tolist() if hasattr(f_plot, 'tolist') else list(f_plot),
@@ -1758,11 +1829,14 @@ while dpg.is_dearpygui_running():
         else:
             dpg.set_value("peak_markers", [[], []])
 
-        if fixed_axes:
-            xmin = max(1.0 if xscale_mode == "Log" else 0.0, f_plot[0] if len(f_plot) else 1.0)
-            xmax = f_plot[-1] if len(f_plot) else 13333.0
-            dpg.set_axis_limits("fft_x", xmin, xmax)
+        # Align axis limits exactly to the first and last plotted points to prevent empty margins
+        xmin = max(1.0 if xscale_mode == "Log" else 0.0, f_plot[0] if len(f_plot) else float(minf))
+        xmax = max(xmin + 1.0, f_plot[-1] if len(f_plot) else float(maxf))
+        dpg.set_axis_limits("fft_x", xmin, xmax)
 
+        autoscale_y = dpg.get_value("fft_autoscale_y") if dpg.does_item_exist("fft_autoscale_y") else True
+
+        if autoscale_y:
             valid = m_plot[m_plot > 0]
             if len(valid):
                 if yscale_mode == "Log":
@@ -1774,10 +1848,18 @@ while dpg.is_dearpygui_running():
             else:
                 ymin = 1e-8 if yscale_mode == "Log" else 0.0
                 ymax = 1.0
-            dpg.set_axis_limits("fft_y", ymin, ymax)
         else:
-            dpg.set_axis_limits_auto("fft_x")
-            dpg.set_axis_limits_auto("fft_y")
+            try:
+                ymin = float(dpg.get_value("fft_ymin_input"))
+                ymax = float(dpg.get_value("fft_ymax_input"))
+                if yscale_mode == "Log" and ymin <= 0.0:
+                    ymin = 1e-8
+                if ymin >= ymax:
+                    ymax = ymin + 1e-3
+            except Exception:
+                ymin = 1e-8 if yscale_mode == "Log" else 0.0
+                ymax = 1.0
+        dpg.set_axis_limits("fft_y", ymin, ymax)
 
     # Metrics update (throttled for high performance)
     if metrics != last_metrics_displayed:
@@ -1803,10 +1885,7 @@ while dpg.is_dearpygui_running():
             else:
                 color = (255, 100, 100)
                 status = "ALARM: ISO Zone D exceeded!"
-                update_status(status, (255, 100, 100))
             dpg.configure_item("metric_vel_rms_val", color=color)
-            if vel > ISO_ZONES["C"]:
-                update_status(status, color)
         except Exception:
             pass
         last_metrics_displayed = metrics.copy()

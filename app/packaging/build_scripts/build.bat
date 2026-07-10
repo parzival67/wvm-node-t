@@ -11,16 +11,21 @@ echo WVM Application - Build and Packaging Script
 echo ================================================
 echo.
 
+set /p APP_VERSION="Enter version number (default: 0.6): "
+if "!APP_VERSION!"=="" set "APP_VERSION=0.6"
+echo Building WVM Application version !APP_VERSION!...
+echo.
+
 REM Detect Python / Virtual Environment
 set "PYTHON_EXE=python"
-set "PIP_EXE=pip"
-set "PYINSTALLER_EXE=pyinstaller"
+set "PIP_EXE=python -m pip"
+set "PYINSTALLER_EXE=python -m PyInstaller"
 
 if exist "venv\Scripts\python.exe" (
     echo [✓] Virtual environment detected at venv\
     set "PYTHON_EXE=venv\Scripts\python.exe"
-    set "PIP_EXE=venv\Scripts\pip.exe"
-    set "PYINSTALLER_EXE=venv\Scripts\pyinstaller.exe"
+    set "PIP_EXE=venv\Scripts\python.exe -m pip"
+    set "PYINSTALLER_EXE=venv\Scripts\python.exe -m PyInstaller"
 ) else (
     echo [!] No virtual environment found. Using global Python.
     REM Check if Python is installed globally
@@ -84,19 +89,42 @@ if not exist "dist\WVM\setup_firewall.ps1" (
 )
 
 echo.
+echo [6/6] Compiling installer with NSIS...
+set "MAKENSIS_EXE=C:\Program Files (x86)\NSIS\makensis.exe"
+if not exist "!MAKENSIS_EXE!" (
+    set "MAKENSIS_EXE=C:\Program Files\NSIS\makensis.exe"
+)
+if not exist "!MAKENSIS_EXE!" (
+    makensis.exe /VERSION >nul 2>&1
+    if not errorlevel 1 (
+        set "MAKENSIS_EXE=makensis.exe"
+    ) else (
+        echo WARNING: makensis.exe not found at standard paths or PATH.
+        echo Please install NSIS from https://nsis.sourceforge.io/
+        echo Skipping automatic installer generation.
+        goto build_end
+    )
+)
+
+echo Packaging with version !APP_VERSION!...
+"!MAKENSIS_EXE!" /DVERSION=!APP_VERSION! packaging\nsis_installers\installer.nsi
+if errorlevel 1 (
+    echo ERROR: makensis compilation failed!
+    pause
+    exit /b 1
+)
+echo [✓] Installer created: WVM_Installer_v!APP_VERSION!.exe
+
+:build_end
+echo.
 echo ================================================
 echo BUILD COMPLETE!
 echo ================================================
 echo.
 echo Output location: %CD%\dist\WVM\
-echo.
-echo Next steps:
-echo 1. Install NSIS from: https://nsis.sourceforge.io/
-echo 2. Right-click packaging\nsis_installers\installer.nsi and select "Compile NSIS Script"
-echo    OR use: "C:\Program Files (x86)\NSIS\makensis.exe" packaging\nsis_installers\installer.nsi
-echo.
-echo 3. The installer will be created as: WVM_Installer_v1.0.exe
-echo 4. Run the installer with Administrator privileges
+if exist "WVM_Installer_v!APP_VERSION!.exe" (
+    echo Installer file: %CD%\WVM_Installer_v!APP_VERSION!.exe
+)
 echo.
 echo For manual testing:
 echo    cd dist\WVM

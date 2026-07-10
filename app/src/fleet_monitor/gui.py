@@ -2,8 +2,8 @@ import os
 import sys
 import time
 import threading
+# pyrefly: ignore [missing-import]
 import dearpygui.dearpygui as dpg
-from .auth import build_login_gui
 
 DEFAULT_BROKER      = "192.168.137.1"
 DEFAULT_PORT        = 1883
@@ -895,7 +895,7 @@ def build_gui(service):
             dpg.add_button(label="Cancel", callback=lambda: dpg.configure_item("config_confirm_popup", show=False), width=80)
 
     # ---- Layout ----
-    with dpg.window(tag="main", label="WVM Fleet Controller", no_scrollbar=True, show=False):
+    with dpg.window(tag="main", label="WVM Fleet Controller", no_scrollbar=True, show=True):
 
         # TOP BAR — connection controls
         with dpg.child_window(height=68, border=False):
@@ -1079,6 +1079,6 @@ def build_gui(service):
                     dpg.add_text(line)
             dpg.set_y_scroll("log_container", -1.0)
 
+    dpg.set_primary_window("main", True)
     dpg.setup_dearpygui()
     dpg.show_viewport()
-    build_login_gui(service)
