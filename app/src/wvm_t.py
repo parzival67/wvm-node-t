@@ -210,6 +210,11 @@ fft_is_invalid = False
 signal_metrics = {"rms": 0.0, "crest": 0.0, "kurtosis": 0.0, "rms_velocity": 0.0}
 band_velocities = [0.0] * len(SPECTRAL_BANDS)
 
+# ADC saturation detection state
+saturation_detected = False
+saturation_last_time = 0.0
+saturation_max_raw = 0
+
 fft_settings = {
     "axis": DEFAULT_AXIS,
     "nfft": DEFAULT_FFT_SIZE,
@@ -548,7 +553,7 @@ def udp_thread():
             last_udp_time = time.time()
             seq, *rest = unpack_fn(data)
             raw = rest[:-3]
-            fs_raw = rest[-3] # Scale indicator directly from microcontroller
+            fs_raw = rest[-3] # Full-scale range from microcontroller (2, 4, 8, or 16)
             axis_raw = rest[-1] # Axis indicator directly from microcontroller
 
             last_seqs.append(seq)
@@ -629,6 +634,7 @@ def udp_thread():
 
 def processing_thread():
     global global_time, CURRENT_FS, total_samples_received
+    global saturation_detected, saturation_last_time, saturation_max_raw
     B = 1024
     BATCH_DRAIN_MAX = 64
     print("[PROC] Ready")
@@ -700,7 +706,15 @@ def processing_thread():
                     sensitivity = FS_RANGES.get(CURRENT_FS, 0.000122)
 
                 # Vectorized numpy scaling instead of Python generator
-                arr = np.array(raw, dtype=np.float64) * sensitivity
+                raw_arr = np.array(raw, dtype=np.int16)
+                arr = raw_arr.astype(np.float64) * sensitivity
+
+                # ADC saturation detection: flag if any raw sample exceeds 97.7% of int16 range
+                max_abs_raw = int(np.max(np.abs(raw_arr)))
+                if max_abs_raw > 32000:
+                    saturation_detected = True
+                    saturation_last_time = time.time()
+                    saturation_max_raw = max(saturation_max_raw, max_abs_raw)
 
                 for i in range(B):
                     batch_times.append(batch_time_base + batch_sample_count * DT + i * DT)
@@ -1506,6 +1520,9 @@ with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
                     dpg.add_text("Kurtosis")
                     dpg.add_text("0.000", tag="metric_kurtosis_val")
 
+            dpg.add_text("⚠ ADC CLIPPING — Increase FS range", tag="saturation_warning",
+                         color=(255, 80, 80), show=False)
+
             dpg.add_spacer(height=8)
             dpg.add_separator()
 
@@ -1889,6 +1906,19 @@ while dpg.is_dearpygui_running():
         except Exception:
             pass
         last_metrics_displayed = metrics.copy()
+
+    # Saturation warning display
+    try:
+        if saturation_detected and (now - saturation_last_time < 2.0):
+            dpg.configure_item("saturation_warning", show=True)
+            dpg.configure_item("saturation_warning",
+                               default_value=f"\u26a0 ADC CLIPPING ({saturation_max_raw}/32767) \u2014 Increase FS range")
+        else:
+            dpg.configure_item("saturation_warning", show=False)
+            saturation_detected = False
+            saturation_max_raw = 0
+    except Exception:
+        pass
 
     # Spectral bands (throttled for high performance)
     if band_velocities_copy != last_bands_displayed:
