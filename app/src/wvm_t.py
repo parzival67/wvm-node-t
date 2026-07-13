@@ -32,6 +32,7 @@ TCP_PORT       = 8888
 SELECTED_DEVICE_NAME = None
 
 # MQTT CONFIG / DEFAULTS
+SYSTEM_PASSKEY = "SMPM"
 MQTT_BROKER = "192.168.137.1"
 MQTT_PORT = 1883
 mqtt_client = None
@@ -62,6 +63,11 @@ def on_mqtt_message(client, userdata, msg):
             return
         device_name = parts[1]
         payload = json.loads(msg.payload.decode("utf-8"))
+        
+        # Verify passkey
+        if payload.get("passkey") != SYSTEM_PASSKEY:
+            return
+
         ip_address = payload.get("ip")
         rssi = payload.get("rssi", "--")
         if ip_address:
@@ -98,6 +104,9 @@ def start_mqtt_client(broker_ip, broker_port):
         mqtt_client.on_connect = on_mqtt_connect
         mqtt_client.on_disconnect = on_mqtt_disconnect
         mqtt_client.on_message = on_mqtt_message
+        
+        # Authenticate using passkey
+        mqtt_client.username_pw_set("wvm_monitor", SYSTEM_PASSKEY)
         
         mqtt_client.connect(broker_ip, broker_port, keepalive=60)
         mqtt_client.loop_start()
@@ -291,9 +300,10 @@ def send_command(cmd):
         
     topic = f"wvm/{SELECTED_DEVICE_NAME}/command"
     try:
-        info = mqtt_client.publish(topic, cmd, qos=1)
+        secured_cmd = f"{SYSTEM_PASSKEY} {cmd}"
+        info = mqtt_client.publish(topic, secured_cmd, qos=1)
         if info.rc == mqtt.MQTT_ERR_SUCCESS:
-            print(f"[MQTT CMD] {topic} → {cmd}")
+            print(f"[MQTT CMD] {topic} → {secured_cmd}")
             return "OK"
         else:
             print(f"[MQTT CMD ERR] Publish failed for {cmd}: rc={info.rc}")
