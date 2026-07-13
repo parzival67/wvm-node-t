@@ -81,6 +81,8 @@ def _cb_toggle_mqtt(sender, app_data):
         _service.broker_ip   = dpg.get_value("broker_input").strip()
         _service.broker_port = int(dpg.get_value("port_input"))
         _service.base_udp_port = int(dpg.get_value("udp_port_input"))
+        _service.mqtt_user   = usr
+        _service.mqtt_pass   = pwd
         _service.local_ip    = _service._detect_local_ip()
         _service.start()
         dpg.configure_item("btn_connect_mqtt", label="DISCONNECT MQTT")
@@ -908,7 +910,15 @@ def build_gui(service):
                 dpg.add_spacer(width=8)
                 with dpg.group():
                     dpg.add_text("Base UDP Port", color=(160, 160, 160))
-                    dpg.add_input_int(default_value=DEFAULT_BASE_UDP, tag="udp_port_input", step=0, width=90)
+                    dpg.add_input_int(default_value=DEFAULT_BASE_UDP, tag="udp_port_input", step=0, width=75)
+                dpg.add_spacer(width=8)
+                with dpg.group():
+                    dpg.add_text("MQTT Username", color=(160, 160, 160))
+                    dpg.add_input_text(default_value="", tag="mqtt_username_input", width=110)
+                dpg.add_spacer(width=8)
+                with dpg.group():
+                    dpg.add_text("MQTT Password", color=(160, 160, 160))
+                    dpg.add_input_text(default_value="", tag="mqtt_password_input", password=True, width=110)
                 dpg.add_spacer(width=16)
                 with dpg.group():
                     dpg.add_text("MQTT", color=(160, 160, 160))
