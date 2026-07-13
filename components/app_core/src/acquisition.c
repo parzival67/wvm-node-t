@@ -53,7 +53,7 @@ static float g_cal_offset_z_mg = 0;
 typedef struct __attribute__((packed)) {
   uint32_t seq;
   int16_t data[1024];
-  uint16_t count;
+  uint16_t full_scale_g;    // Active FS range sent to GUI (2, 4, 8, or 16)
   uint64_t timestamp_us;
   uint8_t axis;
 } fifo_packet_t;
@@ -66,6 +66,8 @@ static void sensor_power_down(stmdev_ctx_t *ctx);
 static void apply_offset_registers(stmdev_ctx_t *ctx, float x_mg, float y_mg, float z_mg);
 static void nvs_save_calibration(float x, float y, float z);
 static bool nvs_load_calibration(float *x, float *y, float *z);
+static void nvs_save_full_scale(uint8_t fs_g);
+static uint8_t nvs_load_full_scale(void);
 static int fs_to_int(iis3dwb_fs_xl_t fs);
 
 void acquisition_init(void) {
@@ -119,6 +121,11 @@ void acquisition_init(void) {
     } else {
         ESP_LOGI(TAG, "No saved calibration found");
     }
+
+    // Load persisted full-scale setting (default ±4g if not saved)
+    uint8_t saved_fs = nvs_load_full_scale();
+    acquisition_set_full_scale(saved_fs);
+    ESP_LOGI(TAG, "Loaded full-scale: +/-%dg", saved_fs);
 
     g_last_activity_us = esp_timer_get_time();
     fifo_queue = xQueueCreate(32, sizeof(fifo_packet_t));
@@ -196,9 +203,11 @@ void acquisition_set_full_scale(uint8_t fs_g) {
         default:
             ESP_LOGE(TAG, "Invalid range: %d, fallback to 4g", fs_g);
             g_full_scale = IIS3DWB_4g;
+            fs_g = 4;
             break;
     }
     iis3dwb_xl_full_scale_set(&dev_ctx, g_full_scale);
+    nvs_save_full_scale(fs_g);
     ESP_LOGI(TAG, "Full scale set to: %dg", fs_to_int(g_full_scale));
 }
 
@@ -424,7 +433,7 @@ void sensor_task(void *pvParameters) {
                         fifo_packet_t *pkt = &pkt_buf[pkt_idx];
                         pkt->seq = packet_seq++;
                         memcpy(pkt->data, accum_buf, sizeof(pkt->data));
-                        pkt->count = 1024;
+                        pkt->full_scale_g = (uint16_t)fs_to_int(g_full_scale);
                         pkt->timestamp_us = t2;
                         pkt->axis = (current_axis == ACQ_AXIS_X) ? 'X' : ((current_axis == ACQ_AXIS_Y) ? 'Y' : 'Z');
 
@@ -534,6 +543,32 @@ static bool nvs_load_calibration(float *x, float *y, float *z) {
     *y = (float)iy / 1000.0f;
     *z = (float)iz / 1000.0f;
     return true;
+}
+
+static void nvs_save_full_scale(uint8_t fs_g) {
+    nvs_handle_t h;
+    if (nvs_open(NVS_CAL_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) {
+        ESP_LOGW(TAG, "Could not open NVS for FS save");
+        return;
+    }
+    nvs_set_u8(h, "fs_g", fs_g);
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+static uint8_t nvs_load_full_scale(void) {
+    nvs_handle_t h;
+    if (nvs_open(NVS_CAL_NAMESPACE, NVS_READONLY, &h) != ESP_OK) {
+        return 4;  // Default ±4g
+    }
+    uint8_t val = 4;
+    nvs_get_u8(h, "fs_g", &val);
+    nvs_close(h);
+    // Validate
+    if (val != 2 && val != 4 && val != 8 && val != 16) {
+        val = 4;
+    }
+    return val;
 }
 
 static int fs_to_int(iis3dwb_fs_xl_t fs) {
