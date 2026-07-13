@@ -19,7 +19,8 @@ typedef struct {
     uint32_t idle_timeout_sec;
     uint32_t measurement_interval_sec;
     uint32_t stream_duration_sec;
-    char passkey[CONFIG_STR_MAX_LEN];
+    char mqtt_user[CONFIG_STR_MAX_LEN];
+    char mqtt_pass[CONFIG_STR_MAX_LEN];
     char machine_id[CONFIG_STR_MAX_LEN];
 } device_config_t;
 

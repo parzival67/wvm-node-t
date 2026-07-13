@@ -8,8 +8,12 @@
 ; INSTALLER CONFIGURATION
 ; ===============================================
 
+!ifndef VERSION
+  !define VERSION "0.6"
+!endif
+
 Name "Wireless Vibration Monitor (WVM)"
-OutFile "..\..\WVM_Installer_v0.6.exe"
+OutFile "..\..\WVM_Installer_v${VERSION}.exe"
 InstallDir "$PROGRAMFILES\WVM"
 RequestExecutionLevel admin
 
@@ -45,7 +49,7 @@ Section "Install Application"
     ; Registry entries (for Add/Remove Programs)
     WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\WVM" "DisplayName" "Wireless Vibration Monitor"
     WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\WVM" "UninstallString" "$INSTDIR\Uninstall.exe"
-    WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\WVM" "DisplayVersion" "1.0"
+    WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\WVM" "DisplayVersion" "${VERSION}"
     WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\WVM" "Publisher" "Vibration Monitoring"
 SectionEnd
 

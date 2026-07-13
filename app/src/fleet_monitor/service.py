@@ -12,12 +12,14 @@ class WVMService:
     RECONNECT_DELAY_SEC = 5
     STALE_CHECK_INTERVAL_SEC = 10
 
-    def __init__(self, broker_ip="192.168.137.1", broker_port=1883, base_udp_port=12345):
+    def __init__(self, broker_ip="192.168.137.1", broker_port=1883, base_udp_port=12345, mqtt_user="", mqtt_pass=""):
         self.broker_ip = broker_ip
         self.broker_port = broker_port
         self.base_udp_port = base_udp_port
+        self.mqtt_user = mqtt_user
+        self.mqtt_pass = mqtt_pass
+        self.mqtt_auth_failed = False
         self.next_udp_port = base_udp_port
-        self.system_passkey = "SMPM"
 
         self.devices = {}          # name -> WVMDevice
         self.devices_lock = threading.Lock()
@@ -165,12 +167,13 @@ class WVMService:
         client.on_connect    = self._on_connect
         client.on_disconnect = self._on_disconnect
         client.on_message    = self._on_message
-        if self.system_passkey:
-            client.username_pw_set("wvm_monitor", self.system_passkey)
+        if self.mqtt_user or self.mqtt_pass:
+            client.username_pw_set(self.mqtt_user, self.mqtt_pass)
         return client
 
     def _connect_mqtt(self):
         self._disconnect_mqtt()
+        self.mqtt_auth_failed = False
         try:
             self._client = self._build_client()
             self._client.connect(self.broker_ip, self.broker_port, keepalive=60)
@@ -217,8 +220,13 @@ class WVMService:
             client.subscribe("wvm/+/status", qos=0)
             self.log("Subscribed to wvm/+/status (wildcard)")
         else:
-            self.log(f"MQTT connection refused (code {code}). Will retry.")
-            self._schedule_reconnect()
+            if code in (4, 5, 134, 135):
+                self.mqtt_auth_failed = True
+                self.log(f"MQTT connection refused (code {code}): Bad username or password. Aborting connection.")
+                self.stop()
+            else:
+                self.log(f"MQTT connection refused (code {code}). Will retry.")
+                self._schedule_reconnect()
 
     def _on_disconnect(self, client, userdata, *args, **kwargs):
         # Support both paho-mqtt v1 (3 args: client, userdata, rc)
@@ -248,12 +256,6 @@ class WVMService:
                 payload = json.loads(msg.payload.decode("utf-8"))
             except (json.JSONDecodeError, UnicodeDecodeError) as e:
                 self.log(f"Bad payload on {msg.topic}: {e}")
-                return
-
-            # Passkey verification
-            device_passkey = payload.get("passkey", "")
-            if device_passkey != self.system_passkey:
-                self.log(f"[SECURITY] Rejected status from '{device_name}': Invalid or missing passkey.")
                 return
 
             state = payload.get("state", "UNKNOWN")
@@ -315,9 +317,8 @@ class WVMService:
             self.log(f"[!] Cannot send to '{device_name}': MQTT not connected")
             return False
         topic = f"wvm/{device_name}/command"
-        secured_cmd = f"{self.system_passkey} {cmd_str}"
         try:
-            result = self._client.publish(topic, secured_cmd, qos=1)
+            result = self._client.publish(topic, cmd_str, qos=1)
             if result.rc != mqtt.MQTT_ERR_SUCCESS:
                 self.log(f"[!] Publish error for '{device_name}': rc={result.rc}")
                 return False
@@ -398,14 +399,6 @@ class WVMService:
             return False
         topic = f"wvm/{device_name}/config"
         try:
-            try:
-                config_data = json.loads(config_json_str)
-                config_data["passkey"] = self.system_passkey
-                config_json_str = json.dumps(config_data)
-            except Exception as e:
-                self.log(f"[!] JSON parsing error for config passkey injection: {e}")
-                return False
-
             result = self._client.publish(topic, config_json_str, qos=1)
             if result.rc != mqtt.MQTT_ERR_SUCCESS:
                 self.log(f"[!] Config publish error for '{device_name}': rc={result.rc}")

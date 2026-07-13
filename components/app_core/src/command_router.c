@@ -219,6 +219,12 @@ void command_router_dispatch_config(const char *payload, size_t len) {
             } else if (strcmp(key, "str_dur") == 0) {
                 new_cfg.stream_duration_sec = atoi(val);
                 updated = true;
+            } else if (strcmp(key, "mqusr") == 0) {
+                strncpy(new_cfg.mqtt_user, val, sizeof(new_cfg.mqtt_user) - 1);
+                updated = true;
+            } else if (strcmp(key, "mqpwd") == 0) {
+                strncpy(new_cfg.mqtt_pass, val, sizeof(new_cfg.mqtt_pass) - 1);
+                updated = true;
             } else if (strcmp(key, "idle_to") == 0) {
                 new_cfg.idle_timeout_sec = atoi(val);
                 updated = true;
@@ -286,6 +292,18 @@ void command_router_dispatch_config(const char *payload, size_t len) {
     item = cJSON_GetObjectItem(root, "str_dur");
     if (cJSON_IsNumber(item)) {
         new_cfg.stream_duration_sec = item->valueint;
+        updated = true;
+    }
+
+    item = cJSON_GetObjectItem(root, "mqusr");
+    if (cJSON_IsString(item)) {
+        strncpy(new_cfg.mqtt_user, item->valuestring, sizeof(new_cfg.mqtt_user) - 1);
+        updated = true;
+    }
+
+    item = cJSON_GetObjectItem(root, "mqpwd");
+    if (cJSON_IsString(item)) {
+        strncpy(new_cfg.mqtt_pass, item->valuestring, sizeof(new_cfg.mqtt_pass) - 1);
         updated = true;
     }
 

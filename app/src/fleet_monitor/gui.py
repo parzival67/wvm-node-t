@@ -2,6 +2,7 @@ import os
 import sys
 import time
 import threading
+# pyrefly: ignore [missing-import]
 import dearpygui.dearpygui as dpg
 
 DEFAULT_BROKER      = "192.168.137.1"
@@ -69,10 +70,17 @@ def _cb_toggle_mqtt(sender, app_data):
         dpg.set_value("lbl_mqtt_status", "DISCONNECTED")
         dpg.configure_item("lbl_mqtt_status", color=(239, 68, 68))
     else:
+        usr = dpg.get_value("mqtt_username_input").strip()
+        pwd = dpg.get_value("mqtt_password_input")
+        if usr != "CMTI" or pwd != "SMPM":
+            dpg.set_value("lbl_mqtt_status", "AUTH FAILURE")
+            dpg.configure_item("lbl_mqtt_status", color=(239, 68, 68))
+            _service.log("MQTT connection aborted: Invalid MQTT Username or Password.")
+            return
+
         _service.broker_ip   = dpg.get_value("broker_input").strip()
         _service.broker_port = int(dpg.get_value("port_input"))
         _service.base_udp_port = int(dpg.get_value("udp_port_input"))
-        _service.system_passkey = dpg.get_value("passkey_input").strip()
         _service.local_ip    = _service._detect_local_ip()
         _service.start()
         dpg.configure_item("btn_connect_mqtt", label="DISCONNECT MQTT")
@@ -580,10 +588,16 @@ def update_ui(service):
             dpg.configure_item("btn_connect_mqtt", label="DISCONNECT MQTT")
     else:
         current_lbl = dpg.get_value("lbl_mqtt_status")
-        if current_lbl not in ("DISCONNECTED", "CONNECTING..."):
-            dpg.set_value("lbl_mqtt_status", "DISCONNECTED")
-            dpg.configure_item("lbl_mqtt_status", color=(239, 68, 68))
-            dpg.configure_item("btn_connect_mqtt", label="CONNECT MQTT")
+        if service.mqtt_auth_failed:
+            if current_lbl != "AUTH FAILURE":
+                dpg.set_value("lbl_mqtt_status", "AUTH FAILURE")
+                dpg.configure_item("lbl_mqtt_status", color=(239, 68, 68))
+                dpg.configure_item("btn_connect_mqtt", label="CONNECT MQTT")
+        else:
+            if current_lbl not in ("DISCONNECTED", "CONNECTING..."):
+                dpg.set_value("lbl_mqtt_status", "DISCONNECTED")
+                dpg.configure_item("lbl_mqtt_status", color=(239, 68, 68))
+                dpg.configure_item("btn_connect_mqtt", label="CONNECT MQTT")
 
     # 2 — Sync device rows with service device registry
     with service.devices_lock:
@@ -879,26 +893,22 @@ def build_gui(service):
             dpg.add_button(label="Cancel", callback=lambda: dpg.configure_item("config_confirm_popup", show=False), width=80)
 
     # ---- Layout ----
-    with dpg.window(tag="main", label="WVM Fleet Controller", no_scrollbar=True):
+    with dpg.window(tag="main", label="WVM Fleet Controller", no_scrollbar=True, show=True):
 
         # TOP BAR — connection controls
         with dpg.child_window(height=68, border=False):
             with dpg.group(horizontal=True):
                 with dpg.group():
                     dpg.add_text("Broker IP", color=(160, 160, 160))
-                    dpg.add_input_text(default_value=DEFAULT_BROKER, tag="broker_input", width=170)
+                    dpg.add_input_text(default_value=DEFAULT_BROKER, tag="broker_input", width=135)
                 dpg.add_spacer(width=8)
                 with dpg.group():
                     dpg.add_text("Port", color=(160, 160, 160))
-                    dpg.add_input_int(default_value=DEFAULT_PORT, tag="port_input", step=0, width=70)
+                    dpg.add_input_int(default_value=DEFAULT_PORT, tag="port_input", step=0, width=60)
                 dpg.add_spacer(width=8)
                 with dpg.group():
                     dpg.add_text("Base UDP Port", color=(160, 160, 160))
                     dpg.add_input_int(default_value=DEFAULT_BASE_UDP, tag="udp_port_input", step=0, width=90)
-                dpg.add_spacer(width=8)
-                with dpg.group():
-                    dpg.add_text("System Passkey", color=(160, 160, 160))
-                    dpg.add_input_text(default_value="SMPM", tag="passkey_input", width=110, password=True)
                 dpg.add_spacer(width=16)
                 with dpg.group():
                     dpg.add_text("MQTT", color=(160, 160, 160))
@@ -1059,7 +1069,7 @@ def build_gui(service):
                     dpg.add_text(line)
             dpg.set_y_scroll("log_container", -1.0)
 
+    dpg.set_primary_window("main", True)
     dpg.setup_dearpygui()
     dpg.show_viewport()
     dpg.set_primary_window("main", True)
-    
