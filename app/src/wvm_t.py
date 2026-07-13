@@ -23,6 +23,8 @@ import sys
 import ctypes
 import paho.mqtt.client as mqtt
 import json
+import tkinter as tk
+from tkinter import filedialog
 
 # ===============================================
 # CONFIG / DEFAULTS
@@ -32,7 +34,7 @@ TCP_PORT       = 8888
 SELECTED_DEVICE_NAME = None
 
 # MQTT CONFIG / DEFAULTS
-MQTT_BROKER = "192.168.137.1"
+MQTT_BROKER = "127.0.0.1"
 MQTT_PORT = 1883
 mqtt_client = None
 mqtt_connected = False
@@ -155,6 +157,8 @@ PLOT_POINT_BUDGET = 1200
 DEFAULT_AXIS = "Z"
 DEFAULT_FFT_SIZE = 16384
 DEFAULT_WINDOW = "hann"
+DEFAULT_ZERO_PADDING = True
+DEFAULT_INTERPOLATE_PEAKS = True
 FFT_UPDATE_RATE = 0.1
 
 ISO_ZONES = {
@@ -215,20 +219,30 @@ saturation_detected = False
 saturation_last_time = 0.0
 saturation_max_raw = 0
 
+# Recording state
+recording_active = False
+recording_data = []
+recording_axis = "Z"
+record_lock = threading.Lock()
+default_record_dir = os.getcwd()
+
 fft_settings = {
     "axis": DEFAULT_AXIS,
     "nfft": DEFAULT_FFT_SIZE,
     "window": DEFAULT_WINDOW,
     "min_freq": 1.0,
-    "max_freq": 13333.0,
+    "max_freq": 10000.0,
     "auto_peaks": True,
     "num_peaks": 10,
     "peak_threshold": 0.1,
     "zoom_fft": False,
     "fft_avg": True,
+    "fft_avg_mode": "Exponential",
     "fft_avg_alpha": 0.8,
     "overlap": "75%",
     "amplitude_mode": "RMS",   # "Peak" = 0-pk amplitude, "RMS" = divide by sqrt(2)
+    "zero_padding": DEFAULT_ZERO_PADDING,
+    "interpolate_peaks": DEFAULT_INTERPOLATE_PEAKS,
 }
 
 last_t_plot = []
@@ -408,6 +422,20 @@ def axis_changed(sender, value):
 # STREAM CONTROL
 # ===============================================
 
+def update_gui_scale_limits(fs_val_str):
+    try:
+        fs_val = float(fs_val_str)
+        # Update time series Y-limits input boxes
+        if dpg.does_item_exist("time_ymin_input"):
+            dpg.set_value("time_ymin_input", -fs_val - 1.0)
+        if dpg.does_item_exist("time_ymax_input"):
+            dpg.set_value("time_ymax_input", fs_val + 1.0)
+        # Update FFT Y-limits input boxes
+        if dpg.does_item_exist("fft_ymax_input"):
+            dpg.set_value("fft_ymax_input", fs_val)
+    except Exception:
+        pass
+
 def fs_changed(sender, value):
     global CURRENT_FS
     resp = send_command(f"SET_FS {value}")
@@ -415,13 +443,7 @@ def fs_changed(sender, value):
         CURRENT_FS = value
         update_sensitivity_display()
         update_status(f"FS set to ±{value}g")
-        # Update default time series Y-limits to follow current standard
-        try:
-            fs_val = float(value)
-            dpg.set_value("time_ymin_input", -fs_val - 1.0)
-            dpg.set_value("time_ymax_input", fs_val + 1.0)
-        except Exception:
-            pass
+        update_gui_scale_limits(value)
     else:
         # Revert GUI choice if hardware command fails
         try:
@@ -635,6 +657,7 @@ def udp_thread():
 def processing_thread():
     global global_time, CURRENT_FS, total_samples_received
     global saturation_detected, saturation_last_time, saturation_max_raw
+    global recording_active, recording_data, recording_axis
     B = 1024
     BATCH_DRAIN_MAX = 64
     print("[PROC] Ready")
@@ -700,6 +723,7 @@ def processing_thread():
                         try:
                             dpg.set_value("fs_combo", fs_val)
                             update_sensitivity_display()
+                            update_gui_scale_limits(fs_val)
                         except Exception:
                             pass
                 else:
@@ -724,6 +748,10 @@ def processing_thread():
 
             # Commit the entire batch to shared buffers under a single lock acquisition
             if batch_sample_count > 0:
+                if recording_active:
+                    with record_lock:
+                        for t_val, d_val in zip(batch_times, batch_data):
+                            recording_data.append((t_val, d_val))
                 with data_lock:
                     if current_gui_axis == "X":
                         x_data.extend(batch_data)
@@ -748,9 +776,10 @@ def get_window_func(name, N):
     elif name == "hamming": return np.hamming(N)
     elif name == "blackman": return np.blackman(N)
     elif name == "rect": return np.ones(N)
+    elif name == "flat-top" or name == "flattop": return signal.windows.flattop(N)
     return np.hanning(N)
 
-def find_peaks_in_spectrum(freqs, mags, num_peaks=5, threshold=0.1):
+def find_peaks_in_spectrum(freqs, mags, num_peaks=5, threshold=0.1, interpolate=True):
     """Find peaks with quadratic interpolation. Operates on the passed
     subarray directly — callers should pre-mask to the band of interest
     so that the distance constraint is relative to the visible region."""
@@ -766,7 +795,21 @@ def find_peaks_in_spectrum(freqs, mags, num_peaks=5, threshold=0.1):
     peaks = []
     for idx in top_indices:
         k = peak_indices[idx]
-        peaks.append((freqs[k], mags[k]))
+        if interpolate and 0 < k < len(mags) - 1:
+            y0, y1, y2 = mags[k - 1], mags[k], mags[k + 1]
+            denom = 2.0 * y1 - y0 - y2
+            if denom != 0:
+                delta = 0.5 * (y2 - y0) / denom
+                delta = max(-0.5, min(0.5, delta))
+                df = freqs[k] - freqs[k - 1]
+                freq_interp = freqs[k] + delta * df
+                mag_interp = y1 + 0.25 * (y2 - y0) * delta
+            else:
+                freq_interp, mag_interp = freqs[k], y1
+        else:
+            freq_interp, mag_interp = freqs[k], mags[k]
+            
+        peaks.append((freq_interp, mag_interp))
         
     return sorted(peaks, key=lambda x: x[0])
 
@@ -804,7 +847,7 @@ def compute_rms_in_band(velocity_block, fs, low, high):
     v_filt = signal.sosfiltfilt(sos, velocity_block)
     return float(np.sqrt(np.mean(v_filt ** 2)))
 
-def compute_zoom_fft(block, fs, fc, BW, nfft, window_name):
+def compute_zoom_fft(block, fs, fc, BW, nfft, window_name, zero_padding=True):
     if BW <= 0:
         D = 1
     else:
@@ -844,14 +887,23 @@ def compute_zoom_fft(block, fs, fc, BW, nfft, window_name):
     win = get_window_func(window_name, nfft)
     # Do not subtract np.mean(decimated) since that erases components at center frequency fc
     windowed = decimated * win
-    spec = np.fft.fft(windowed)
     
-    freqs = fc + np.fft.fftfreq(nfft, 1.0 / (fs / D))
+    pad_factor = 4 if zero_padding else 1
+    nfft_calc = nfft * pad_factor
+    spec = np.fft.fft(windowed, nfft_calc)
+    
+    freqs = fc + np.fft.fftfreq(nfft_calc, 1.0 / (fs / D))
     spec_shifted = np.fft.fftshift(spec)
     freqs_shifted = np.fft.fftshift(freqs)
     
     win_sum = np.sum(win)
     mags = np.abs(spec_shifted) * (2.0 / win_sum) if win_sum > 0 else np.abs(spec_shifted) / nfft
+    
+    # Correct for Chebyshev decimation filter DC gain loss (-0.10 dB) in filtfilt
+    if D > 1:
+        # Linear gain correction: 10**(0.10 / 20.0) ≈ 1.01158
+        mags = mags / 0.988553
+        
     return freqs_shifted, mags
 
 def analysis_thread():
@@ -859,6 +911,7 @@ def analysis_thread():
     
     last_fft_sample_index = 0
     avg_mags = None
+    avg_count = 0
     last_avg_config = None
     
     while True:
@@ -866,6 +919,7 @@ def analysis_thread():
             if not running:
                 time.sleep(0.1)
                 avg_mags = None
+                avg_count = 0
                 last_avg_config = None
                 continue
                 
@@ -880,9 +934,12 @@ def analysis_thread():
                 fmax = fft_settings["max_freq"]
                 zoom_fft = fft_settings.get("zoom_fft", False)
                 fft_avg = fft_settings.get("fft_avg", True)
+                fft_avg_mode = fft_settings.get("fft_avg_mode", "Exponential")
                 alpha = fft_settings.get("fft_avg_alpha", 0.8)
                 overlap_str = fft_settings.get("overlap", "75%")
                 amplitude_mode = fft_settings.get("amplitude_mode", "RMS")
+                zero_padding = fft_settings.get("zero_padding", True)
+                interpolate_peaks = fft_settings.get("interpolate_peaks", True)
 
             try:
                 overlap_pct = float(overlap_str.replace("%", "")) / 100.0
@@ -974,7 +1031,7 @@ def analysis_thread():
 
             if not zoom_fft or zoom_data_sufficient:
                 if zoom_fft and BW > 0:
-                    freqs_full, mags_full = compute_zoom_fft(block, fs, fc, BW, nfft, window_name)
+                    freqs_full, mags_full = compute_zoom_fft(block, fs, fc, BW, nfft, window_name, zero_padding)
                     # For zoom FFT: extract only the in-band portion for display and averaging
                     # This prevents zeros outside the band from diluting the EMA average
                     band_mask = (freqs_full >= fmin) & (freqs_full <= fmax)
@@ -987,8 +1044,10 @@ def analysis_thread():
                     detrended = block - np.mean(block)
                     win = get_window_func(window_name, nfft)
                     windowed = detrended * win
-                    spec = np.fft.rfft(windowed)
-                    freqs = np.fft.rfftfreq(nfft, DT)
+                    pad_factor = 4 if zero_padding else 1
+                    n_fft_pad = nfft * pad_factor
+                    spec = np.fft.rfft(windowed, n_fft_pad)
+                    freqs = np.fft.rfftfreq(n_fft_pad, DT)
                     win_sum = np.sum(win)
                     # Compute peak (0-pk) amplitudes; convert to RMS if requested
                     mags = np.abs(spec) * (2.0 / win_sum) if win_sum > 0 else np.abs(spec) / nfft
@@ -1003,16 +1062,24 @@ def analysis_thread():
                 if not np.all(np.isfinite(mags_display_raw)):
                     mags_display_raw = np.nan_to_num(mags_display_raw, nan=0.0, posinf=0.0, neginf=0.0)
 
-                avg_config = (axis, nfft, window_name, fmin, fmax, zoom_fft)
+                avg_config = (axis, nfft, window_name, fmin, fmax, zoom_fft, fft_avg_mode)
                 if last_avg_config != avg_config or not fft_avg:
                     avg_mags = None
+                    avg_count = 0
                     last_avg_config = avg_config
 
                 if fft_avg:
                     if avg_mags is None or len(avg_mags) != len(mags_display_raw):
                         avg_mags = mags_display_raw.copy()
+                        avg_count = 1
                     else:
-                        avg_mags = alpha * avg_mags + (1.0 - alpha) * mags_display_raw
+                        if fft_avg_mode == "Exponential":
+                            avg_mags = alpha * avg_mags + (1.0 - alpha) * mags_display_raw
+                        elif fft_avg_mode == "Peak Hold":
+                            avg_mags = np.maximum(avg_mags, mags_display_raw)
+                        elif fft_avg_mode == "Linear":
+                            avg_count += 1
+                            avg_mags = ((avg_count - 1) * avg_mags + mags_display_raw) / avg_count
                     mags_display = avg_mags
                 else:
                     mags_display = mags_display_raw
@@ -1022,13 +1089,13 @@ def analysis_thread():
                 if auto_peaks:
                     if zoom_fft:
                         # freqs and mags_display are already the in-band subarray
-                        peaks = find_peaks_in_spectrum(freqs, mags_display, num_peaks, peak_threshold)
+                        peaks = find_peaks_in_spectrum(freqs, mags_display, num_peaks, peak_threshold, interpolate_peaks)
                     else:
                         # Extract in-band portion for peak detection (correct distance constraint)
                         pk_mask = (freqs >= fmin) & (freqs <= fmax)
                         pk_freqs = freqs[pk_mask]
                         pk_mags = mags_display[pk_mask]
-                        peaks = find_peaks_in_spectrum(pk_freqs, pk_mags, num_peaks, peak_threshold)
+                        peaks = find_peaks_in_spectrum(pk_freqs, pk_mags, num_peaks, peak_threshold, interpolate_peaks)
                 else:
                     peaks = []
             else:
@@ -1177,6 +1244,18 @@ with dpg.theme(tag="red_btn_theme"):
         dpg.add_theme_color(dpg.mvThemeCol_ButtonHovered, (60, 60, 60))
         dpg.add_theme_color(dpg.mvThemeCol_ButtonActive, (30, 30, 30))
 
+with dpg.theme(tag="vibrant_green_theme"):
+    with dpg.theme_component(dpg.mvButton):
+        dpg.add_theme_color(dpg.mvThemeCol_Button, (34, 112, 63))
+        dpg.add_theme_color(dpg.mvThemeCol_ButtonHovered, (46, 139, 87))
+        dpg.add_theme_color(dpg.mvThemeCol_ButtonActive, (26, 82, 47))
+
+with dpg.theme(tag="vibrant_red_theme"):
+    with dpg.theme_component(dpg.mvButton):
+        dpg.add_theme_color(dpg.mvThemeCol_Button, (165, 42, 42))
+        dpg.add_theme_color(dpg.mvThemeCol_ButtonHovered, (200, 50, 50))
+        dpg.add_theme_color(dpg.mvThemeCol_ButtonActive, (120, 30, 30))
+
 dpg.bind_theme("sci")
 
 def trigger_calibration():
@@ -1226,9 +1305,28 @@ def apply_fft_config():
         
         fft_settings["zoom_fft"] = dpg.get_value("cfg_zoom_fft")
         fft_settings["fft_avg"] = dpg.get_value("cfg_fft_avg")
+        fft_settings["fft_avg_mode"] = dpg.get_value("cfg_fft_avg_mode")
         fft_settings["fft_avg_alpha"] = dpg.get_value("cfg_fft_avg_alpha")
         fft_settings["overlap"] = dpg.get_value("cfg_fft_overlap")
         fft_settings["amplitude_mode"] = dpg.get_value("cfg_amplitude_mode")
+        fft_settings["zero_padding"] = dpg.get_value("cfg_zero_padding") if dpg.does_item_exist("cfg_zero_padding") else True
+        fft_settings["interpolate_peaks"] = dpg.get_value("cfg_interpolate_peaks") if dpg.does_item_exist("cfg_interpolate_peaks") else True
+        
+        # Manage visibility of averaging UI components
+        avg_enabled = fft_settings["fft_avg"]
+        avg_mode = fft_settings["fft_avg_mode"]
+        if avg_enabled:
+            try: dpg.configure_item("avg_options_group", show=True)
+            except Exception: pass
+            if avg_mode == "Exponential":
+                try: dpg.configure_item("cfg_fft_avg_alpha", show=True)
+                except Exception: pass
+            else:
+                try: dpg.configure_item("cfg_fft_avg_alpha", show=False)
+                except Exception: pass
+        else:
+            try: dpg.configure_item("avg_options_group", show=False)
+            except Exception: pass
         # Update peaks table column header and FFT Y-axis label to reflect current amplitude unit
         if fft_settings["amplitude_mode"] == "RMS":
             unit_label = "Mag (g rms)"
@@ -1248,15 +1346,17 @@ def apply_fft_config():
 def freq_min_slider_changed(sender, value):
     try:
         dpg.set_value("freq_min_input", value)
+        dpg.set_value("cfg_zoom_fft", True)
     except Exception:
         pass
     apply_fft_config()
 
 def freq_min_input_changed(sender, value):
     try:
-        val = max(1, min(13333, value))
+        val = max(1, min(10000, value))
         dpg.set_value("freq_min_slider", val)
         dpg.set_value("freq_min_input", val)
+        dpg.set_value("cfg_zoom_fft", True)
     except Exception:
         pass
     apply_fft_config()
@@ -1264,15 +1364,17 @@ def freq_min_input_changed(sender, value):
 def freq_max_slider_changed(sender, value):
     try:
         dpg.set_value("freq_max_input", value)
+        dpg.set_value("cfg_zoom_fft", True)
     except Exception:
         pass
     apply_fft_config()
 
 def freq_max_input_changed(sender, value):
     try:
-        val = max(0, min(13333, value))
+        val = max(0, min(10000, value))
         dpg.set_value("freq_max_slider", val)
         dpg.set_value("freq_max_input", val)
+        dpg.set_value("cfg_zoom_fft", True)
     except Exception:
         pass
     apply_fft_config()
@@ -1297,6 +1399,98 @@ def fft_autoscale_y_changed(sender, value):
         dpg.configure_item("fft_ymax_input", enabled=not value)
     except Exception:
         pass
+
+def folder_input_manual_changed(sender, app_data):
+    pass
+
+def select_folder_callback(sender, app_data):
+    try:
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        selected_path = filedialog.askdirectory(initialdir=dpg.get_value("record_folder_input"))
+        root.destroy()
+        if selected_path:
+            selected_path = os.path.normpath(selected_path)
+            dpg.set_value("record_folder_input", selected_path)
+            update_status(f"Folder selected: {selected_path}", (100, 255, 100))
+    except Exception as e:
+        print("[FOLDER DIALOG ERR]", e)
+
+def save_recording_callback(sender, app_data):
+    global recording_data, recording_axis
+    filename = dpg.get_value("recording_filename_input").strip()
+    dpg.configure_item("recording_save_modal", show=False)
+    
+    if not filename or filename.lower() == "discard":
+        discard_recording_callback(None, None)
+        return
+        
+    folder = dpg.get_value("record_folder_input").strip()
+    if not os.path.isdir(folder):
+        update_status("✗ Invalid folder path", (255, 100, 100))
+        with record_lock:
+            recording_data.clear()
+        return
+
+    timestamp = time.strftime("%d%m%y_%H%M")
+    full_filename = f"{filename}_{timestamp}.csv"
+    full_path = os.path.join(folder, full_filename)
+    
+    with record_lock:
+        data_copy = list(recording_data)
+        recording_data.clear()
+        
+    dpg.set_value("record_status_txt", f"Status: Saving to {full_filename}...")
+    threading.Thread(target=write_csv_thread, args=(full_path, data_copy, recording_axis), daemon=True).start()
+
+def discard_recording_callback(sender, app_data):
+    global recording_data
+    with record_lock:
+        recording_data.clear()
+    dpg.configure_item("recording_save_modal", show=False)
+    dpg.set_value("record_status_txt", "Status: Discarded")
+    update_status("Recording discarded", (255, 150, 100))
+
+def write_csv_thread(filepath, data_copy, axis):
+    try:
+        with open(filepath, "w", newline='') as f:
+            writer = csv.writer(f)
+            writer.writerow(["time_s", f"acceleration_{axis.lower()}_g"])
+            for t_val, d_val in data_copy:
+                writer.writerow([t_val, d_val])
+        print(f"[RECORD] Saved {len(data_copy)} samples to {filepath}")
+        dpg.set_value("record_status_txt", f"Status: Saved {os.path.basename(filepath)}")
+        update_status(f"✓ Saved: {os.path.basename(filepath)}", (100, 255, 100))
+    except Exception as e:
+        print(f"[RECORD ERROR] {e}")
+        dpg.set_value("record_status_txt", f"Status: Error saving")
+        update_status(f"✗ Save failed: {e}", (255, 100, 100))
+
+def toggle_record_callback(sender, app_data):
+    global recording_active, recording_axis
+    if not running:
+        update_status("✗ Start stream before recording", (255, 100, 100))
+        return
+        
+    if not recording_active:
+        recording_active = True
+        recording_axis = dpg.get_value("cfg_axis")
+        with record_lock:
+            recording_data.clear()
+        dpg.configure_item("btn_record", label="Stop Record")
+        dpg.bind_item_theme("btn_record", "vibrant_red_theme")
+        dpg.set_value("record_status_txt", f"Status: Recording {recording_axis} axis...")
+        update_status("Recording started...", (100, 255, 100))
+    else:
+        recording_active = False
+        dpg.configure_item("btn_record", label="Start Record")
+        dpg.bind_item_theme("btn_record", "vibrant_green_theme")
+        dpg.set_value("record_status_txt", "Status: Processing...")
+        # Open modal
+        dpg.set_value("recording_filename_input", "")
+        dpg.configure_item("recording_save_modal", show=True)
+
 
 def toggle_time_series(sender, value):
     """Show or hide the time series plot, expanding the FFT to fill the space."""
@@ -1430,26 +1624,44 @@ with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
             dpg.add_text("FFT SETTINGS", color=(100,200,255))
             dpg.bind_item_font(dpg.last_item(), font_bold)
             with dpg.group(horizontal=True):
-                dpg.add_combo(["rect","hann","hamming","blackman"], default_value=DEFAULT_WINDOW, 
-                            label="Window", width=90, tag="cfg_window")
+                dpg.add_text("Window:")
+                dpg.add_combo(["rect","hann","hamming","blackman","flat-top"], default_value=DEFAULT_WINDOW, 
+                            width=95, tag="cfg_window", callback=lambda s,a: apply_fft_config())
                 dpg.add_spacer(width=10)
+                dpg.add_text("Size:")
                 dpg.add_combo([256,512,1024,2048,4096,8192,16384], default_value=DEFAULT_FFT_SIZE, 
-                            label="Size", width=70, tag="cfg_nfft", callback=lambda s,a: update_freq_resolution())
+                            width=75, tag="cfg_nfft", callback=lambda s,a: [update_freq_resolution(), apply_fft_config()])
+            
+            with dpg.group(horizontal=True):
+                dpg.add_text("Resolution:", color=(162,222,255))
                 dpg.add_text(default_value=f"fr={1.0/(DEFAULT_FFT_SIZE*DT):.2f} Hz", color=(162,222,255), tag="cfg_nfft_txt")
             
             with dpg.group(horizontal=True):
-                dpg.add_checkbox(label="Zoom FFT", default_value=False, tag="cfg_zoom_fft")
-                dpg.add_spacer(width=10)
+                dpg.add_checkbox(label="Zoom FFT", default_value=False, tag="cfg_zoom_fft", callback=lambda s,a: apply_fft_config())
+                dpg.add_spacer(width=15)
+                dpg.add_text("Overlap:")
                 dpg.add_combo(["0%","50%","75%","90%"], default_value="75%", 
-                            label="Overlap", width=70, tag="cfg_fft_overlap")
+                            width=65, tag="cfg_fft_overlap", callback=lambda s,a: apply_fft_config())
             
             with dpg.group(horizontal=True):
-                dpg.add_checkbox(label="FFT Avg", default_value=False, tag="cfg_fft_avg")
-                dpg.add_spacer(width=5)
-                dpg.add_slider_float(label="Alpha", min_value=0.0, max_value=0.95, default_value=0.8, tag="cfg_fft_avg_alpha", width=120)
+                dpg.add_checkbox(label="FFT Averaging", default_value=False, tag="cfg_fft_avg", callback=lambda s, a: apply_fft_config())
+                dpg.add_spacer(width=15)
+                dpg.add_checkbox(label="4x Padding", default_value=DEFAULT_ZERO_PADDING, tag="cfg_zero_padding", callback=lambda s,a: apply_fft_config())
+                
+            with dpg.group(horizontal=True):
+                dpg.add_checkbox(label="Interp Peaks", default_value=DEFAULT_INTERPOLATE_PEAKS, tag="cfg_interpolate_peaks", callback=lambda s,a: apply_fft_config())
+
+            with dpg.group(tag="avg_options_group", horizontal=True):
+                dpg.add_spacer(width=15)
+                dpg.add_text("Mode:")
+                dpg.add_combo(["Exponential", "Peak Hold", "Linear"], default_value="Exponential",
+                             width=110, tag="cfg_fft_avg_mode", callback=lambda s, a: apply_fft_config())
+                dpg.add_spacer(width=10)
+                dpg.add_slider_float(label="Alpha", min_value=0.0, max_value=0.95, default_value=0.8, 
+                                     tag="cfg_fft_avg_alpha", width=90, callback=lambda s, a: apply_fft_config())
 
             with dpg.group(horizontal=True):
-                dpg.add_text("Amplitude:", color=(180,180,180))
+                dpg.add_text("Amplitude Mode:", color=(180,180,180))
                 dpg.add_radio_button(
                     ["RMS", "Peak"],
                     default_value="RMS",
@@ -1461,13 +1673,15 @@ with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
             dpg.add_spacer(height=5)
             with dpg.group(horizontal=True):
                 dpg.add_text("Band Min (Hz):")
-                dpg.add_slider_int(default_value=1, min_value=1, max_value=13333, width=150, callback=freq_min_slider_changed, tag="freq_min_slider")
-                dpg.add_input_int(default_value=1, width=80, callback=freq_min_input_changed, step=0, step_fast=0, tag="freq_min_input")
+                dpg.add_spacer(width=5)
+                dpg.add_slider_int(default_value=1, min_value=1, max_value=10000, width=150, callback=freq_min_slider_changed, tag="freq_min_slider")
+                dpg.add_input_int(default_value=1, width=70, callback=freq_min_input_changed, step=0, step_fast=0, tag="freq_min_input")
             
             with dpg.group(horizontal=True):
                 dpg.add_text("Band Max (Hz):")
-                dpg.add_slider_int(default_value=13333, min_value=0, max_value=13333, width=150, callback=freq_max_slider_changed, tag="freq_max_slider")
-                dpg.add_input_int(default_value=13333, width=80, callback=freq_max_input_changed, step=0, step_fast=0, tag="freq_max_input")
+                dpg.add_spacer(width=5)
+                dpg.add_slider_int(default_value=10000, min_value=0, max_value=10000, width=150, callback=freq_max_slider_changed, tag="freq_max_slider")
+                dpg.add_input_int(default_value=10000, width=70, callback=freq_max_input_changed, step=0, step_fast=0, tag="freq_max_input")
             
             dpg.add_spacer(height=2)
             dpg.add_separator()
@@ -1501,49 +1715,59 @@ with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
             dpg.add_spacer(height=2)
             dpg.add_separator()
 
-            dpg.add_text("METRICS (ISO 20816-3)", color=(100,200,255))
-            dpg.bind_item_font(dpg.last_item(), font_bold)
-            with dpg.table(header_row=True, borders_innerH=True, borders_outerH=True, borders_innerV=True, borders_outerV=True):
-                dpg.add_table_column(label="Metric", width_fixed=True, init_width_or_weight=110)
-                dpg.add_table_column(label="Value", width_fixed=True, init_width_or_weight=130)
-                
-                with dpg.table_row():
-                    dpg.add_text("RMS (g)", tag="metric_rms_label")
-                    dpg.add_text("0.000000", tag="metric_rms_val")
-                with dpg.table_row():
-                    dpg.add_text("RMS (mm/s)")
-                    dpg.add_text("0.000", tag="metric_vel_rms_val")
-                with dpg.table_row():
-                    dpg.add_text("Crest Factor")
-                    dpg.add_text("0.000", tag="metric_crest_val")
-                with dpg.table_row():
-                    dpg.add_text("Kurtosis")
-                    dpg.add_text("0.000", tag="metric_kurtosis_val")
-
-            dpg.add_text("⚠ ADC CLIPPING — Increase FS range", tag="saturation_warning",
-                         color=(255, 80, 80), show=False)
-
-            dpg.add_spacer(height=8)
-            dpg.add_separator()
-
-            dpg.add_text("SPECTRAL BANDS (Vel RMS mm/s)", color=(100,200,255))
-            dpg.bind_item_font(dpg.last_item(), font_bold)
-            with dpg.table(tag="bands_table", header_row=True, borders_innerH=True, borders_outerH=True, borders_innerV=True, borders_outerV=True):
-                dpg.add_table_column(label="Band", width_fixed=True, init_width_or_weight=140)
-                dpg.add_table_column(label="Vel RMS (mm/s)", width_fixed=True, init_width_or_weight=100)
-                for i, (_, _, label) in enumerate(SPECTRAL_BANDS):
+            with dpg.collapsing_header(label="Metrics & ISO Status", default_open=False):
+                dpg.add_text("METRICS (ISO 20816-3)", color=(100,200,255))
+                dpg.bind_item_font(dpg.last_item(), font_bold)
+                with dpg.table(header_row=True, borders_innerH=True, borders_outerH=True, borders_innerV=True, borders_outerV=True):
+                    dpg.add_table_column(label="Metric", width_fixed=True, init_width_or_weight=110)
+                    dpg.add_table_column(label="Value", width_fixed=True, init_width_or_weight=130)
+                    
                     with dpg.table_row():
-                        dpg.add_text(label)
-                        dpg.add_text("0.000", tag=f"band_vel_{i}")
+                        dpg.add_text("RMS (g)", tag="metric_rms_label")
+                        dpg.add_text("0.000000", tag="metric_rms_val")
+                    with dpg.table_row():
+                        dpg.add_text("RMS (mm/s)")
+                        dpg.add_text("0.000", tag="metric_vel_rms_val")
+                    with dpg.table_row():
+                        dpg.add_text("Crest Factor")
+                        dpg.add_text("0.000", tag="metric_crest_val")
+                    with dpg.table_row():
+                        dpg.add_text("Kurtosis")
+                        dpg.add_text("0.000", tag="metric_kurtosis_val")
+
+                dpg.add_text("⚠ ADC CLIPPING — Increase FS range", tag="saturation_warning",
+                             color=(255, 80, 80), show=False)
+
+                dpg.add_spacer(height=8)
+                dpg.add_separator()
+
+                dpg.add_text("SPECTRAL BANDS (Vel RMS mm/s)", color=(100,200,255))
+                dpg.bind_item_font(dpg.last_item(), font_bold)
+                with dpg.table(tag="bands_table", header_row=True, borders_innerH=True, borders_outerH=True, borders_innerV=True, borders_outerV=True):
+                    dpg.add_table_column(label="Band", width_fixed=True, init_width_or_weight=140)
+                    dpg.add_table_column(label="Vel RMS (mm/s)", width_fixed=True, init_width_or_weight=100)
+                    for i, (_, _, label) in enumerate(SPECTRAL_BANDS):
+                        with dpg.table_row():
+                            dpg.add_text(label)
+                            dpg.add_text("0.000", tag=f"band_vel_{i}")
 
             dpg.add_spacer(height=2)
             dpg.add_separator()
 
-            dpg.add_text("EXPORT", color=(100,200,255))
+            dpg.add_text("RECORDING", color=(100,200,255))
             dpg.bind_item_font(dpg.last_item(), font_bold)
+            
             with dpg.group(horizontal=True):
-                dpg.add_button(label="FFT CSV", tag="btn_export_fft", width=120)
-                dpg.add_button(label="TS CSV", tag="btn_export_ts", width=120)
+                dpg.add_input_text(default_value=default_record_dir, tag="record_folder_input", width=310, callback=folder_input_manual_changed)
+                dpg.add_button(label="📁", callback=select_folder_callback, width=30, tag="btn_browse_folder")
+                with dpg.tooltip(dpg.last_item()):
+                    dpg.add_text("Browse folder path")
+
+            dpg.add_spacer(height=2)
+            dpg.add_button(label="Start Record", tag="btn_record", callback=toggle_record_callback, width=-1, height=30)
+            dpg.bind_item_theme("btn_record", "vibrant_green_theme")
+
+            dpg.add_text(default_value="Status: Idle", tag="record_status_txt", color=(180, 180, 180))
 
         with dpg.child_window(autosize_x=True, height=-25):
             with dpg.child_window(height=-300, tag="fft_child"):
@@ -1580,6 +1804,18 @@ with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
                 dpg.add_text("Ready", tag="status_text", color=(255,180,100))
             dpg.add_text("FPS: --", tag="status_fps", color=(100, 200, 255))
 
+
+
+# Save Modal Window
+with dpg.window(label="Save Recording", modal=True, show=False, tag="recording_save_modal", width=320, height=120, no_resize=True, no_move=True, pos=[520, 300]):
+    dpg.add_text("Enter file name:")
+    dpg.add_input_text(tag="recording_filename_input", default_value="vibration_record")
+    dpg.add_spacer(height=5)
+    with dpg.group(horizontal=True):
+        dpg.add_button(label="Save", width=145, callback=save_recording_callback, tag="btn_save_record")
+        dpg.add_spacer(width=5)
+        dpg.add_button(label="Discard", width=145, callback=discard_recording_callback, tag="btn_discard_record")
+
 dpg.setup_dearpygui()
 dpg.show_viewport()
 dpg.set_primary_window("main", True)
@@ -1605,6 +1841,9 @@ try:
     dpg.bind_item_theme("time_intersection", "red_plus_theme")
     dpg.bind_item_theme("btn_start", "green_btn_theme")
     dpg.bind_item_theme("btn_stop", "red_btn_theme")
+    dpg.bind_item_theme("btn_save_record", "vibrant_green_theme")
+    dpg.bind_item_theme("btn_discard_record", "vibrant_red_theme")
+    dpg.bind_item_theme("btn_record", "vibrant_green_theme")
 except Exception as e:
     print(f"[THEME BIND ERR] {e}")
 
@@ -1612,48 +1851,7 @@ except Exception as e:
 # CALLBACKS
 # ===============================================
 
-def export_fft_csv():
-    with analysis_lock:
-        f = fft_freqs.copy()
-        m = fft_magnitude.copy()
-        p = fft_peaks.copy()
-    if f.size == 0:
-        update_status("No FFT data", (255, 100, 100))
-        return
-    path = os.path.join(os.getcwd(), "fft_export.csv")
-    with open(path, "w", newline='') as csvfile:
-        writer = csv.writer(csvfile)
-        writer.writerow(["freq_hz", "magnitude_g"])
-        for a, b in zip(f, m):
-            writer.writerow([a, b])
-        if p:
-            writer.writerow([])
-            writer.writerow(["Peaks"])
-            writer.writerow(["#", "freq_hz", "magnitude_g"])
-            for i, (freq, mag) in enumerate(p, 1):
-                writer.writerow([i, freq, mag])
-    update_status(f"✓ FFT exported: {path}", (100, 255, 100))
 
-def export_ts_csv():
-    with data_lock:
-        tlen = len(t_data)
-        if tlen == 0:
-            update_status("No time data", (255, 100, 100))
-            return
-        axis = dpg.get_value("cfg_axis")
-        src = x_data if axis == "X" else (y_data if axis == "Y" else z_data)
-        tlist = list(t_data)
-        dlist = list(src)
-    path = os.path.join(os.getcwd(), "ts_export.csv")
-    with open(path, "w", newline='') as csvfile:
-        writer = csv.writer(csvfile)
-        writer.writerow(["time_s", f"{axis}_g"])
-        for t, d in zip(tlist, dlist):
-            writer.writerow([t, d])
-    update_status(f"✓ TS exported: {path}", (100, 255, 100))
-
-dpg.set_item_callback("btn_export_fft", export_fft_csv)
-dpg.set_item_callback("btn_export_ts", export_ts_csv)
 
 def update_peaks_table(peaks):
     try:
@@ -2081,5 +2279,14 @@ try:
         ctypes.windll.user32.ShowCursor(True)
 except Exception:
     pass
+
+# Send STOP command to active device on exit
+try:
+    if mqtt_client and mqtt_connected and SELECTED_DEVICE_NAME:
+        print(f"[CLEANUP] Sending STOP command to {SELECTED_DEVICE_NAME}...")
+        mqtt_client.publish(f"wvm/{SELECTED_DEVICE_NAME}/command", "STOP", qos=1)
+        time.sleep(0.15)  # Allow network queue to flush
+except Exception as e:
+    print(f"[CLEANUP ERROR] {e}")
 
 dpg.destroy_context()

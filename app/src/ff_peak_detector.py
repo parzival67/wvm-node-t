@@ -8,12 +8,12 @@ import matplotlib.pyplot as plt
 # USER CONFIGURATION BAND
 # Configure your target frequency band for Zoom FFT here
 # ==============================================================================
-ZOOM_FMIN = 157.0   # Minimum frequency of the target region (Hz)
-ZOOM_FMAX = 161.0   # Maximum frequency of the target region (Hz)
+ZOOM_FMIN = 1   # Minimum frequency of the target region (Hz)
+ZOOM_FMAX = 10000   # Maximum frequency of the target region (Hz)
 ZOOM_FFT_SIZE = 16384  # FFT bin size for Zoom FFT (e.g. 8192, 16384)
 # ==============================================================================
 
-CSV_PATH = "ts_export.csv"
+CSV_PATH = r"D:\docs\PROJECTS\WVM\firmware\wvm-node-t\app\src\vibration_record_130726_1231.csv"
 
 def load_data(csv_path):
     print(f"Loading data from {csv_path}...")
