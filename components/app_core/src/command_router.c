@@ -41,6 +41,15 @@ void command_router_dispatch(const char *payload, size_t len) {
         return;
     }
 
+    // Passkey verification
+    size_t passkey_len = strlen(g_device_config.passkey);
+    if (strncmp(start, g_device_config.passkey, passkey_len) != 0 || start[passkey_len] != ' ') {
+        ESP_LOGW(TAG, "Security violation: command rejected due to invalid/missing passkey");
+        free(cmd);
+        return;
+    }
+    start += passkey_len + 1; // Advance past passkey and space
+
     ESP_LOGI(TAG, "Received command: '%s'", start);
 
     // ---- START ----
@@ -163,10 +172,19 @@ void command_router_dispatch_config(const char *payload, size_t len) {
         memcpy(line, payload, len);
         line[len] = '\0';
 
-        char *eq = strchr(line, '=');
+        // Passkey verification for KEY=VALUE
+        size_t passkey_len = strlen(g_device_config.passkey);
+        if (strncmp(line, g_device_config.passkey, passkey_len) != 0 || line[passkey_len] != ' ') {
+            ESP_LOGW(TAG, "Security violation: config KEY=VALUE rejected due to invalid/missing passkey");
+            free(line);
+            return;
+        }
+        char *cfg_start = line + passkey_len + 1;
+
+        char *eq = strchr(cfg_start, '=');
         if (eq) {
             *eq = '\0';
-            char *key = line;
+            char *key = cfg_start;
             char *val = eq + 1;
             // Trim whitespace
             while (*key && *key <= ' ') key++;
@@ -210,6 +228,9 @@ void command_router_dispatch_config(const char *payload, size_t len) {
             } else if (strcmp(key, "idle_to") == 0) {
                 new_cfg.idle_timeout_sec = atoi(val);
                 updated = true;
+            } else if (strcmp(key, "passkey") == 0) {
+                strncpy(new_cfg.passkey, val, sizeof(new_cfg.passkey) - 1);
+                updated = true;
             }
 
             if (updated) {
@@ -221,7 +242,14 @@ void command_router_dispatch_config(const char *payload, size_t len) {
         return;
     }
 
-    // Process JSON configs
+    // Process JSON configs - check passkey first
+    cJSON *pk = cJSON_GetObjectItem(root, "passkey");
+    if (!cJSON_IsString(pk) || strcmp(pk->valuestring, g_device_config.passkey) != 0) {
+        ESP_LOGW(TAG, "Security violation: config update rejected due to invalid/missing passkey JSON field");
+        cJSON_Delete(root);
+        return;
+    }
+
     device_config_t new_cfg = g_device_config;
     bool updated = false;
 
@@ -282,6 +310,12 @@ void command_router_dispatch_config(const char *payload, size_t len) {
     item = cJSON_GetObjectItem(root, "idle_to");
     if (cJSON_IsNumber(item)) {
         new_cfg.idle_timeout_sec = item->valueint;
+        updated = true;
+    }
+
+    item = cJSON_GetObjectItem(root, "new_passkey");
+    if (cJSON_IsString(item)) {
+        strncpy(new_cfg.passkey, item->valuestring, sizeof(new_cfg.passkey) - 1);
         updated = true;
     }
 

@@ -20,6 +20,7 @@ class WVMService:
         self.mqtt_pass = mqtt_pass
         self.mqtt_auth_failed = False
         self.next_udp_port = base_udp_port
+        self.system_passkey = "SMPM"
 
         self.devices = {}          # name -> WVMDevice
         self.devices_lock = threading.Lock()
@@ -169,6 +170,8 @@ class WVMService:
         client.on_message    = self._on_message
         if self.mqtt_user or self.mqtt_pass:
             client.username_pw_set(self.mqtt_user, self.mqtt_pass)
+        elif self.system_passkey:
+            client.username_pw_set("wvm_monitor", self.system_passkey)
         return client
 
     def _connect_mqtt(self):
@@ -317,8 +320,9 @@ class WVMService:
             self.log(f"[!] Cannot send to '{device_name}': MQTT not connected")
             return False
         topic = f"wvm/{device_name}/command"
+        secured_cmd = f"{self.system_passkey} {cmd_str}"
         try:
-            result = self._client.publish(topic, cmd_str, qos=1)
+            result = self._client.publish(topic, secured_cmd, qos=1)
             if result.rc != mqtt.MQTT_ERR_SUCCESS:
                 self.log(f"[!] Publish error for '{device_name}': rc={result.rc}")
                 return False
@@ -399,6 +403,14 @@ class WVMService:
             return False
         topic = f"wvm/{device_name}/config"
         try:
+            try:
+                config_data = json.loads(config_json_str)
+                config_data["passkey"] = self.system_passkey
+                config_json_str = json.dumps(config_data)
+            except Exception as e:
+                self.log(f"[!] JSON parsing error for config passkey injection: {e}")
+                return False
+
             result = self._client.publish(topic, config_json_str, qos=1)
             if result.rc != mqtt.MQTT_ERR_SUCCESS:
                 self.log(f"[!] Config publish error for '{device_name}': rc={result.rc}")

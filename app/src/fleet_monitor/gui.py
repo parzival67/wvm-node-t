@@ -1082,3 +1082,4 @@ def build_gui(service):
     dpg.set_primary_window("main", True)
     dpg.setup_dearpygui()
     dpg.show_viewport()
+    dpg.set_primary_window("main", True)

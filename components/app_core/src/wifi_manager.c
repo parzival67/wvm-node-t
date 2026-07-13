@@ -94,7 +94,7 @@ void wifi_manager_init(void) {
     };
     strncpy((char *)wifi_config.sta.ssid, g_device_config.wifi_ssid, sizeof(wifi_config.sta.ssid) - 1);
     strncpy((char *)wifi_config.sta.password, g_device_config.wifi_pass, sizeof(wifi_config.sta.password) - 1);
-    ESP_LOGI(TAG, "Connecting to SSID: '%s' | Pass: '%s'", (char *)wifi_config.sta.ssid, (char *)wifi_config.sta.password);
+    ESP_LOGI(TAG, "Connecting to SSID: '%s'", (char *)wifi_config.sta.ssid);
  
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));

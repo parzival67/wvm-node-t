@@ -15,11 +15,17 @@ _service = None
 def _hash_password(password, salt=None):
     if not salt:
         salt = secrets.token_hex(16)
-    pwd_hash = hashlib.sha256((password + salt).encode('utf-8')).hexdigest()
+    # Using PBKDF2-HMAC-SHA256 with 100,000 iterations for secure password storage
+    pwd_hash = hashlib.pbkdf2_hmac(
+        'sha256',
+        password.encode('utf-8'),
+        salt.encode('utf-8'),
+        100000
+    ).hex()
     return salt, pwd_hash
 
 def _init_database():
-    """Create local SQLite database if not exists and seed it with default user."""
+    """Create local SQLite database if not exists and seed/migrate default user."""
     try:
         conn = sqlite3.connect(DB_FILE)
         cursor = conn.cursor()
@@ -33,12 +39,23 @@ def _init_database():
         conn.commit()
         
         # Check if default user exists
-        cursor.execute("SELECT 1 FROM users WHERE username = ?", (AUTH_USER,))
-        if not cursor.fetchone():
+        cursor.execute("SELECT password_hash, salt FROM users WHERE username = ?", (AUTH_USER,))
+        row = cursor.fetchone()
+        if not row:
             salt, pwd_hash = _hash_password(AUTH_PASS)
             cursor.execute("INSERT INTO users (username, password_hash, salt) VALUES (?, ?, ?)",
                            (AUTH_USER, pwd_hash, salt))
             conn.commit()
+        else:
+            # Check if default user CMTI has the old SHA-256 hash, and migrate if so
+            stored_hash, salt = row
+            old_hash = hashlib.sha256((AUTH_PASS + salt).encode('utf-8')).hexdigest()
+            if stored_hash == old_hash:
+                new_salt, new_hash = _hash_password(AUTH_PASS)
+                cursor.execute("UPDATE users SET password_hash = ?, salt = ? WHERE username = ?",
+                               (new_hash, new_salt, AUTH_USER))
+                conn.commit()
+                print("[AUTH] Successfully migrated default user 'CMTI' to PBKDF2-HMAC-SHA256")
         conn.close()
     except Exception as e:
         print(f"[AUTH DB INIT ERROR] {e}")

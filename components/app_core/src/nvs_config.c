@@ -29,13 +29,14 @@ void nvs_config_load_defaults(void) {
   g_device_config.idle_timeout_sec = DEFAULT_IDLE_TIMEOUT_SEC;
   g_device_config.measurement_interval_sec = DEFAULT_MEASUREMENT_INTERVAL_SEC;
   g_device_config.stream_duration_sec = DEFAULT_STREAM_DURATION_SEC;
+  strncpy(g_device_config.passkey, DEFAULT_PASSKEY, CONFIG_STR_MAX_LEN - 1);
 
   // Generate machine ID from MAC address
   uint8_t mac[6];
   esp_read_mac(mac, ESP_MAC_WIFI_STA);
   snprintf(g_device_config.machine_id, CONFIG_STR_MAX_LEN,
-           "WVM_NODE_SMC_%02X%02X%02X%02X%02X%02X", mac[0], mac[1], mac[2],
-           mac[3], mac[4], mac[5]);
+           "WVM_NODE_%02X%02X%02X%02X%02X%02X", mac[0], mac[1], mac[2], mac[3],
+           mac[4], mac[5]);
 }
 
 void nvs_config_init(void) {
@@ -85,6 +86,9 @@ void nvs_config_load(void) {
   nvs_get_str(h, "mqurl", g_device_config.mqtt_broker_url, &size);
 
   size = CONFIG_STR_MAX_LEN;
+  nvs_get_str(h, "passkey", g_device_config.passkey, &size);
+
+  size = CONFIG_STR_MAX_LEN;
   nvs_get_str(h, "mqusr", g_device_config.mqtt_user, &size);
 
   size = CONFIG_STR_MAX_LEN;
@@ -124,6 +128,7 @@ void nvs_config_save(const device_config_t *cfg) {
   nvs_set_str(h, "udp_ip", cfg->udp_target_ip);
   nvs_set_u16(h, "udpport", cfg->udp_port);
   nvs_set_str(h, "mqurl", cfg->mqtt_broker_url);
+  nvs_set_str(h, "passkey", cfg->passkey);
   nvs_set_str(h, "mqusr", cfg->mqtt_user);
   nvs_set_str(h, "mqpwd", cfg->mqtt_pass);
   nvs_set_u32(h, "idle_to", cfg->idle_timeout_sec);
