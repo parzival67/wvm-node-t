@@ -72,10 +72,9 @@ void mqtt_manager_publish_status(const char *state, int rssi) {
     port = g_device_config.udp_port;
   }
 
-  char json_payload[256];
+  char json_payload[200];
   snprintf(json_payload, sizeof(json_payload),
-           "{\"state\":\"%s\",\"rssi\":%d,\"ip\":\"%s\",\"port\":%d,\"passkey\":\"%s\"}",
-           state, rssi, ip_str, port, g_device_config.passkey);
+           "{\"state\":\"%s\",\"rssi\":%d,\"ip\":\"%s\",\"port\":%d}", state, rssi, ip_str, port);
   esp_mqtt_client_publish(mqtt_client, topic_status, json_payload, 0, 1, 0);
   ESP_LOGD(TAG, "Published status: %s", json_payload);
 }
@@ -87,10 +86,10 @@ void mqtt_manager_publish_ota_status(const char *state, int progress) {
   char ip_str[32] = "0.0.0.0";
   wifi_manager_get_ip_str(ip_str, sizeof(ip_str));
 
-  char json_payload[256];
+  char json_payload[192];
   snprintf(json_payload, sizeof(json_payload),
-           "{\"state\":\"%s\",\"rssi\":%d,\"ip\":\"%s\",\"progress\":%d,\"passkey\":\"%s\"}",
-           state, wifi_manager_get_rssi(), ip_str, progress, g_device_config.passkey);
+           "{\"state\":\"%s\",\"rssi\":%d,\"ip\":\"%s\",\"progress\":%d}",
+           state, wifi_manager_get_rssi(), ip_str, progress);
   esp_mqtt_client_publish(mqtt_client, topic_status, json_payload, 0, 1, 0);
   ESP_LOGD(TAG, "Published OTA status: %s", json_payload);
 }

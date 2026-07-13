@@ -63,11 +63,6 @@ def on_mqtt_message(client, userdata, msg):
             return
         device_name = parts[1]
         payload = json.loads(msg.payload.decode("utf-8"))
-        
-        # Verify passkey
-        if payload.get("passkey") != SYSTEM_PASSKEY:
-            return
-
         ip_address = payload.get("ip")
         rssi = payload.get("rssi", "--")
         if ip_address:

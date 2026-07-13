@@ -261,12 +261,6 @@ class WVMService:
                 self.log(f"Bad payload on {msg.topic}: {e}")
                 return
 
-            # Passkey verification
-            device_passkey = payload.get("passkey", "")
-            if device_passkey != self.system_passkey:
-                self.log(f"[SECURITY] Rejected status from '{device_name}': Invalid or missing passkey.")
-                return
-
             state = payload.get("state", "UNKNOWN")
             rssi  = payload.get("rssi", -127)
             ip_address = payload.get("ip", "—")
