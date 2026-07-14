@@ -1019,8 +1019,16 @@ def analysis_thread():
             if len(block_metrics) < n_metrics:
                 block_metrics = np.pad(block_metrics, (0, n_metrics - len(block_metrics)))
 
+            # Calculate 5-second average from data_snapshot
+            samples_5s = int(5.0 * fs)
+            if len(data_snapshot) > 0:
+                avg_5s = float(np.mean(data_snapshot[-min(len(data_snapshot), samples_5s):]))
+            else:
+                avg_5s = 0.0
+
             if not has_lost_metrics:
                 metrics = compute_signal_metrics(block_metrics)
+                metrics["avg_5s"] = avg_5s
                 try:
                     velocity_block = compute_velocity_block(block_metrics, fs)
                     metrics["rms_velocity"] = compute_rms_in_band(velocity_block, fs, 10.0, 1000.0)
@@ -1034,7 +1042,7 @@ def analysis_thread():
                     except Exception:
                         band_vel.append(0.0)
             else:
-                metrics = {"rms": 0.0, "crest": 0.0, "kurtosis": 0.0, "rms_velocity": 0.0}
+                metrics = {"rms": 0.0, "crest": 0.0, "kurtosis": 0.0, "rms_velocity": 0.0, "avg_5s": avg_5s}
                 band_vel = [0.0] * len(SPECTRAL_BANDS)
 
             fft_is_invalid = has_lost_fft
@@ -1753,6 +1761,9 @@ with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
                     with dpg.table_row():
                         dpg.add_text("Kurtosis")
                         dpg.add_text("0.000", tag="metric_kurtosis_val")
+                    with dpg.table_row():
+                        dpg.add_text("5s Average (g)", tag="metric_avg_5s_label")
+                        dpg.add_text("0.000000", tag="metric_avg_5s_val")
 
                 dpg.add_text("⚠ ADC CLIPPING — Increase FS range", tag="saturation_warning",
                              color=(255, 80, 80), show=False)
@@ -2102,6 +2113,7 @@ while dpg.is_dearpygui_running():
             dpg.set_value("metric_crest_val", f"{metrics['crest']:.3f}")
             dpg.set_value("metric_kurtosis_val", f"{metrics['kurtosis']:.3f}")
             dpg.set_value("metric_vel_rms_val", f"{metrics['rms_velocity']:.3f}")
+            dpg.set_value("metric_avg_5s_val", f"{metrics.get('avg_5s', 0.0):.6f}")
 
             vel = metrics['rms_velocity']
             if vel <= ISO_ZONES["A"]:
