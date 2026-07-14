@@ -23,6 +23,8 @@ void command_router_dispatch(const char *payload, size_t len) {
     memcpy(cmd, payload, len);
     cmd[len] = '\0';
 
+    ESP_LOGI(TAG, "Raw payload received: '%s' (len: %d)", cmd, (int)len);
+
     // Trim leading whitespace
     char *start = cmd;
     while (*start && *start <= ' ') {

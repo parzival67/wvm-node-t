@@ -36,6 +36,9 @@ SELECTED_DEVICE_NAME = None
 # MQTT CONFIG / DEFAULTS
 MQTT_BROKER = "127.0.0.1"
 MQTT_PORT = 1883
+MQTT_USER = "wvm_monitor"
+MQTT_PASS = "SMPM"
+MQTT_PASSKEY = "SMPM"
 mqtt_client = None
 mqtt_connected = False
 discovered_devices = {}  # device_name -> {"ip": ip, "last_seen": time}
@@ -101,6 +104,11 @@ def start_mqtt_client(broker_ip, broker_port):
         mqtt_client.on_disconnect = on_mqtt_disconnect
         mqtt_client.on_message = on_mqtt_message
         
+        username = dpg.get_value("mqtt_username_input").strip() if dpg.does_item_exist("mqtt_username_input") else MQTT_USER
+        password = dpg.get_value("mqtt_password_input") if dpg.does_item_exist("mqtt_password_input") else MQTT_PASS
+        if username or password:
+            mqtt_client.username_pw_set(username, password)
+            
         mqtt_client.connect(broker_ip, broker_port, keepalive=60)
         mqtt_client.loop_start()
     except Exception as e:
@@ -305,12 +313,14 @@ def send_command(cmd):
         
     topic = f"wvm/{SELECTED_DEVICE_NAME}/command"
     try:
-        info = mqtt_client.publish(topic, cmd, qos=1)
+        passkey = dpg.get_value("mqtt_passkey_input") if dpg.does_item_exist("mqtt_passkey_input") else MQTT_PASSKEY
+        secured_cmd = f"{passkey} {cmd}"
+        info = mqtt_client.publish(topic, secured_cmd, qos=1)
         if info.rc == mqtt.MQTT_ERR_SUCCESS:
-            print(f"[MQTT CMD] {topic} → {cmd}")
+            print(f"[MQTT CMD] {topic} → {secured_cmd}")
             return "OK"
         else:
-            print(f"[MQTT CMD ERR] Publish failed for {cmd}: rc={info.rc}")
+            print(f"[MQTT CMD ERR] Publish failed for {secured_cmd}: rc={info.rc}")
             return ""
     except Exception as e:
         print(f"[MQTT CMD ERROR] {e}")
@@ -1516,8 +1526,17 @@ with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
                         dpg.add_text("Broker IP:", color=(150, 150, 150))
                         dpg.add_input_text(default_value=MQTT_BROKER, tag="mqtt_broker_input", width=135)
                         dpg.add_input_int(default_value=MQTT_PORT, tag="mqtt_port_input", width=50, step=0, label="")
-                        # dpg.add_spacer(width=5)
                         dpg.add_button(label="CONN", width=65, callback=reconnect_mqtt_callback)
+                    
+                    with dpg.group(horizontal=True):
+                        dpg.add_text("MQTT User:", color=(150, 150, 150))
+                        dpg.add_input_text(default_value=MQTT_USER, tag="mqtt_username_input", width=95)
+                        dpg.add_text("Pass:", color=(150, 150, 150))
+                        dpg.add_input_text(default_value=MQTT_PASS, tag="mqtt_password_input", width=95, password=True)
+                    
+                    with dpg.group(horizontal=True):
+                        dpg.add_text("Dev Key:  ", color=(150, 150, 150))
+                        dpg.add_input_text(default_value=MQTT_PASSKEY, tag="mqtt_passkey_input", width=135, password=True)
                     
                     dpg.add_spacer(height=2)
                     dpg.add_separator()
@@ -2284,7 +2303,8 @@ except Exception:
 try:
     if mqtt_client and mqtt_connected and SELECTED_DEVICE_NAME:
         print(f"[CLEANUP] Sending STOP command to {SELECTED_DEVICE_NAME}...")
-        mqtt_client.publish(f"wvm/{SELECTED_DEVICE_NAME}/command", "STOP", qos=1)
+        passkey = dpg.get_value("mqtt_passkey_input") if dpg.does_item_exist("mqtt_passkey_input") else MQTT_PASSKEY
+        mqtt_client.publish(f"wvm/{SELECTED_DEVICE_NAME}/command", f"{passkey} STOP", qos=1)
         time.sleep(0.15)  # Allow network queue to flush
 except Exception as e:
     print(f"[CLEANUP ERROR] {e}")
