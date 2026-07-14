@@ -11,8 +11,8 @@ echo WVM Application - Build and Packaging Script
 echo ================================================
 echo.
 
-set /p APP_VERSION="Enter version number (default: 0.6): "
-if "!APP_VERSION!"=="" set "APP_VERSION=0.6"
+set /p APP_VERSION="Enter version number (default: 0.7): "
+if "!APP_VERSION!"=="" set "APP_VERSION=0.7"
 echo Building WVM Application version !APP_VERSION!...
 echo.
 

@@ -95,7 +95,7 @@ echo 1. Install NSIS from: https://nsis.sourceforge.io/
 echo 2. Right-click packaging\nsis_installers\installer_fleet_monitor.nsi and select "Compile NSIS Script"
 echo    OR use: "C:\Program Files (x86)\NSIS\makensis.exe" packaging\nsis_installers\installer_fleet_monitor.nsi
 echo.
-echo 3. The installer will be created as: WVM_FleetMonitor_Installer_v0.6.exe
+echo 3. The installer will be created as: WVM_FleetMonitor_Installer_v0.7.exe
 echo 4. Run the installer with Administrator privileges
 echo.
 echo For manual testing:

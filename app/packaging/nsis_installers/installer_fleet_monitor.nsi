@@ -9,7 +9,7 @@
 ; ===============================================
 
 Name "WVM Fleet Monitor"
-OutFile "..\..\WVM_FleetMonitor_Installer_v0.2.exe"
+OutFile "..\..\WVM_FleetMonitor_Installer_v0.7.exe"
 InstallDir "$PROGRAMFILES\WVM_FleetMonitor"
 RequestExecutionLevel admin
 
