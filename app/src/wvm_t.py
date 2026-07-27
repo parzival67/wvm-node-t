@@ -227,12 +227,40 @@ saturation_detected = False
 saturation_last_time = 0.0
 saturation_max_raw = 0
 
+def is_dir_writable(folder):
+    if not folder or not os.path.isdir(folder):
+        return False
+    norm_folder = os.path.normpath(folder).lower()
+    if "program files" in norm_folder or "windows" in norm_folder or "system32" in norm_folder:
+        return False
+    test_file = os.path.join(folder, f".wvm_write_test_{os.getpid()}.tmp")
+    try:
+        with open(test_file, "w") as f:
+            f.write("test")
+        os.remove(test_file)
+        return True
+    except Exception:
+        return False
+
+def get_default_record_dir():
+    docs_dir = os.path.join(os.path.expanduser("~"), "Documents")
+    if os.path.exists(docs_dir) and is_dir_writable(docs_dir):
+        return os.path.normpath(docs_dir)
+    home_dir = os.path.expanduser("~")
+    if os.path.exists(home_dir) and is_dir_writable(home_dir):
+        return os.path.normpath(home_dir)
+    cwd = os.getcwd()
+    if is_dir_writable(cwd):
+        return os.path.normpath(cwd)
+    import tempfile
+    return os.path.normpath(tempfile.gettempdir())
+
 # Recording state
 recording_active = False
 recording_data = []
 recording_axis = "Z"
 record_lock = threading.Lock()
-default_record_dir = os.getcwd()
+default_record_dir = get_default_record_dir()
 
 fft_settings = {
     "axis": DEFAULT_AXIS,
@@ -759,9 +787,13 @@ def processing_thread():
             # Commit the entire batch to shared buffers under a single lock acquisition
             if batch_sample_count > 0:
                 if recording_active:
+                    with analysis_lock:
+                        cur_rms = signal_metrics.get("rms", 0.0)
+                        cur_peak = signal_metrics.get("peak", 0.0)
+                        cur_freq = fft_peaks[0][0] if (fft_peaks and len(fft_peaks) > 0) else 0.0
                     with record_lock:
                         for t_val, d_val in zip(batch_times, batch_data):
-                            recording_data.append((t_val, d_val))
+                            recording_data.append((t_val, d_val, cur_freq, cur_rms, cur_peak))
                 with data_lock:
                     if current_gui_axis == "X":
                         x_data.extend(batch_data)
@@ -824,7 +856,7 @@ def find_peaks_in_spectrum(freqs, mags, num_peaks=5, threshold=0.1, interpolate=
     return sorted(peaks, key=lambda x: x[0])
 
 def compute_signal_metrics(data):
-    if len(data) < 2: return {"rms": 0.0, "crest": 0.0, "kurtosis": 0.0}
+    if len(data) < 2: return {"rms": 0.0, "crest": 0.0, "kurtosis": 0.0, "peak": 0.0}
     arr = np.array(data)
     # Detrend: remove DC (gravity) component so metrics reflect vibration only
     arr = arr - np.mean(arr)
@@ -833,7 +865,7 @@ def compute_signal_metrics(data):
     crest = peak / rms if rms > 0 else 0.0
     std = np.std(arr)
     kurt = np.mean((arr / std) ** 4) - 3.0 if std > 0 else 0.0
-    return {"rms": float(rms), "crest": float(crest), "kurtosis": float(kurt)}
+    return {"rms": float(rms), "crest": float(crest), "kurtosis": float(kurt), "peak": float(peak)}
 
 def compute_velocity_block(accel_block, fs):
     accel_detrend = accel_block - np.mean(accel_block)
@@ -1430,26 +1462,31 @@ def select_folder_callback(sender, app_data):
         root.destroy()
         if selected_path:
             selected_path = os.path.normpath(selected_path)
-            dpg.set_value("record_folder_input", selected_path)
-            update_status(f"Folder selected: {selected_path}", (100, 255, 100))
+            if not is_dir_writable(selected_path):
+                update_status("⚠️ Selected folder is protected (non-writable). Please choose another folder.", (255, 100, 100))
+            else:
+                dpg.set_value("record_folder_input", selected_path)
+                update_status(f"Folder selected: {selected_path}", (100, 255, 100))
     except Exception as e:
         print("[FOLDER DIALOG ERR]", e)
 
 def save_recording_callback(sender, app_data):
     global recording_data, recording_axis
     filename = dpg.get_value("recording_filename_input").strip()
-    dpg.configure_item("recording_save_modal", show=False)
     
     if not filename or filename.lower() == "discard":
+        dpg.configure_item("recording_save_modal", show=False)
         discard_recording_callback(None, None)
         return
         
     folder = dpg.get_value("record_folder_input").strip()
-    if not os.path.isdir(folder):
-        update_status("✗ Invalid folder path", (255, 100, 100))
-        with record_lock:
-            recording_data.clear()
-        return
+    if not os.path.isdir(folder) or not is_dir_writable(folder):
+        fallback_dir = get_default_record_dir()
+        update_status(f"⚠️ Protected folder. Redirected to: {fallback_dir}", (255, 200, 100))
+        dpg.set_value("record_folder_input", fallback_dir)
+        folder = fallback_dir
+
+    dpg.configure_item("recording_save_modal", show=False)
 
     timestamp = time.strftime("%d%m%y_%H%M")
     full_filename = f"{filename}_{timestamp}.csv"
@@ -1474,15 +1511,20 @@ def write_csv_thread(filepath, data_copy, axis):
     try:
         with open(filepath, "w", newline='') as f:
             writer = csv.writer(f)
-            writer.writerow(["time_s", f"acceleration_{axis.lower()}_g"])
-            for t_val, d_val in data_copy:
-                writer.writerow([t_val, d_val])
+            writer.writerow(["Time_s", f"Acceleration_{axis.lower()}_g", "Frequency_s", "RMS", "Peak"])
+            for row in data_copy:
+                if len(row) == 5:
+                    t_val, d_val, freq_val, rms_val, peak_val = row
+                    writer.writerow([t_val, d_val, freq_val, rms_val, peak_val])
+                elif len(row) == 2:
+                    t_val, d_val = row
+                    writer.writerow([t_val, d_val, 0.0, 0.0, 0.0])
         print(f"[RECORD] Saved {len(data_copy)} samples to {filepath}")
         dpg.set_value("record_status_txt", f"Status: Saved {os.path.basename(filepath)}")
         update_status(f"✓ Saved: {os.path.basename(filepath)}", (100, 255, 100))
     except Exception as e:
         print(f"[RECORD ERROR] {e}")
-        dpg.set_value("record_status_txt", f"Status: Error saving")
+        dpg.set_value("record_status_txt", "Status: Error saving")
         update_status(f"✗ Save failed: {e}", (255, 100, 100))
 
 def toggle_record_callback(sender, app_data):
