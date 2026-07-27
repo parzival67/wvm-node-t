@@ -262,6 +262,13 @@ recording_axis = "Z"
 record_lock = threading.Lock()
 default_record_dir = get_default_record_dir()
 
+reset_avg_flag = False
+
+def reset_averaging_callback():
+    global reset_avg_flag
+    reset_avg_flag = True
+    update_status("FFT Averaging reset", (100, 255, 100))
+
 fft_settings = {
     "axis": DEFAULT_AXIS,
     "nfft": DEFAULT_FFT_SIZE,
@@ -274,7 +281,10 @@ fft_settings = {
     "zoom_fft": False,
     "fft_avg": True,
     "fft_avg_mode": "Exponential",
-    "fft_avg_alpha": 0.8,
+    "fft_avg_n": 16,
+    "fft_avg_alpha": 0.9375,
+    "fft_avg_domain": "Frequency Domain",
+    "fft_avg_repeat": False,
     "overlap": "75%",
     "amplitude_mode": "RMS",   # "Peak" = 0-pk amplitude, "RMS" = divide by sqrt(2)
     "zero_padding": DEFAULT_ZERO_PADDING,
@@ -949,10 +959,11 @@ def compute_zoom_fft(block, fs, fc, BW, nfft, window_name, zero_padding=True):
     return freqs_shifted, mags
 
 def analysis_thread():
-    global fft_freqs, fft_magnitude, fft_peaks, signal_metrics, band_velocities, fft_is_invalid
+    global fft_freqs, fft_magnitude, fft_peaks, signal_metrics, band_velocities, fft_is_invalid, reset_avg_flag
     
     last_fft_sample_index = 0
     avg_mags = None
+    avg_block_buf = None
     avg_count = 0
     last_avg_config = None
     
@@ -961,10 +972,17 @@ def analysis_thread():
             if not running:
                 time.sleep(0.1)
                 avg_mags = None
+                avg_block_buf = None
                 avg_count = 0
                 last_avg_config = None
                 continue
                 
+            if reset_avg_flag:
+                avg_mags = None
+                avg_block_buf = None
+                avg_count = 0
+                reset_avg_flag = False
+
             with analysis_lock:
                 axis = fft_settings["axis"]
                 nfft = int(fft_settings["nfft"])
@@ -977,7 +995,9 @@ def analysis_thread():
                 zoom_fft = fft_settings.get("zoom_fft", False)
                 fft_avg = fft_settings.get("fft_avg", True)
                 fft_avg_mode = fft_settings.get("fft_avg_mode", "Exponential")
-                alpha = fft_settings.get("fft_avg_alpha", 0.8)
+                target_n = fft_settings.get("fft_avg_n", 16)
+                avg_domain = fft_settings.get("fft_avg_domain", "Frequency Domain")
+                avg_repeat = fft_settings.get("fft_avg_repeat", False)
                 overlap_str = fft_settings.get("overlap", "75%")
                 amplitude_mode = fft_settings.get("amplitude_mode", "RMS")
                 zero_padding = fft_settings.get("zero_padding", True)
@@ -1074,14 +1094,45 @@ def analysis_thread():
                     except Exception:
                         band_vel.append(0.0)
             else:
-                metrics = {"rms": 0.0, "crest": 0.0, "kurtosis": 0.0, "rms_velocity": 0.0, "avg_5s": avg_5s}
+                metrics = {"rms": 0.0, "crest": 0.0, "kurtosis": 0.0, "rms_velocity": 0.0, "avg_5s": avg_5s, "peak": 0.0}
                 band_vel = [0.0] * len(SPECTRAL_BANDS)
 
             fft_is_invalid = has_lost_fft
 
             if not zoom_fft or zoom_data_sufficient:
+                avg_config = (axis, nfft, window_name, fmin, fmax, zoom_fft, fft_avg_mode, target_n, avg_domain, avg_repeat)
+                if last_avg_config != avg_config or not fft_avg:
+                    avg_mags = None
+                    avg_block_buf = None
+                    avg_count = 0
+                    last_avg_config = avg_config
+
+                # Time Domain Pre-FFT Averaging
+                if fft_avg and avg_domain == "Time Domain":
+                    if avg_block_buf is None or len(avg_block_buf) != len(block):
+                        avg_block_buf = block.copy()
+                        avg_count = 1
+                    else:
+                        if fft_avg_mode == "Linear":
+                            if avg_count < target_n:
+                                avg_count += 1
+                                avg_block_buf = ((avg_count - 1) * avg_block_buf + block) / avg_count
+                            elif avg_repeat:
+                                avg_count = 1
+                                avg_block_buf = block.copy()
+                        elif fft_avg_mode == "Exponential":
+                            alpha = 1.0 - (1.0 / float(target_n))
+                            avg_block_buf = alpha * avg_block_buf + (1.0 - alpha) * block
+                            avg_count += 1
+                        elif fft_avg_mode == "Peak Hold":
+                            avg_block_buf = np.maximum(avg_block_buf, block)
+                            avg_count += 1
+                    fft_input_block = avg_block_buf
+                else:
+                    fft_input_block = block
+
                 if zoom_fft and BW > 0:
-                    freqs_full, mags_full = compute_zoom_fft(block, fs, fc, BW, nfft, window_name, zero_padding)
+                    freqs_full, mags_full = compute_zoom_fft(fft_input_block, fs, fc, BW, nfft, window_name, zero_padding)
                     # For zoom FFT: extract only the in-band portion for display and averaging
                     # This prevents zeros outside the band from diluting the EMA average
                     band_mask = (freqs_full >= fmin) & (freqs_full <= fmax)
@@ -1091,7 +1142,7 @@ def analysis_thread():
                     if amplitude_mode == "RMS":
                         mags_display_raw = mags_display_raw / np.sqrt(2.0)
                 else:
-                    detrended = block - np.mean(block)
+                    detrended = fft_input_block - np.mean(fft_input_block)
                     win = get_window_func(window_name, nfft)
                     windowed = detrended * win
                     pad_factor = 4 if zero_padding else 1
@@ -1112,27 +1163,43 @@ def analysis_thread():
                 if not np.all(np.isfinite(mags_display_raw)):
                     mags_display_raw = np.nan_to_num(mags_display_raw, nan=0.0, posinf=0.0, neginf=0.0)
 
-                avg_config = (axis, nfft, window_name, fmin, fmax, zoom_fft, fft_avg_mode)
-                if last_avg_config != avg_config or not fft_avg:
-                    avg_mags = None
-                    avg_count = 0
-                    last_avg_config = avg_config
-
-                if fft_avg:
+                # Frequency Domain Post-FFT Averaging
+                if fft_avg and avg_domain == "Frequency Domain":
                     if avg_mags is None or len(avg_mags) != len(mags_display_raw):
                         avg_mags = mags_display_raw.copy()
                         avg_count = 1
                     else:
                         if fft_avg_mode == "Exponential":
+                            alpha = 1.0 - (1.0 / float(target_n))
                             avg_mags = alpha * avg_mags + (1.0 - alpha) * mags_display_raw
+                            avg_count += 1
                         elif fft_avg_mode == "Peak Hold":
                             avg_mags = np.maximum(avg_mags, mags_display_raw)
-                        elif fft_avg_mode == "Linear":
                             avg_count += 1
-                            avg_mags = ((avg_count - 1) * avg_mags + mags_display_raw) / avg_count
+                        elif fft_avg_mode == "Linear":
+                            if avg_count < target_n:
+                                avg_count += 1
+                                avg_mags = ((avg_count - 1) * avg_mags + mags_display_raw) / avg_count
+                            elif avg_repeat:
+                                avg_count = 1
+                                avg_mags = mags_display_raw.copy()
                     mags_display = avg_mags
                 else:
                     mags_display = mags_display_raw
+
+                if dpg.does_item_exist("cfg_avg_status_txt"):
+                    if fft_avg:
+                        dom_tag = "Freq" if avg_domain == "Frequency Domain" else "Time"
+                        if fft_avg_mode == "Linear":
+                            held = (avg_count >= target_n) and not avg_repeat
+                            status_str = f"Avg ({dom_tag}): {avg_count}/{target_n}" + (" [HOLD]" if held else "")
+                        elif fft_avg_mode == "Exponential":
+                            status_str = f"Avg ({dom_tag}): {avg_count} (N={target_n})"
+                        else:
+                            status_str = f"Avg ({dom_tag}): {avg_count} (Peak Hold)"
+                        dpg.set_value("cfg_avg_status_txt", status_str)
+                    else:
+                        dpg.set_value("cfg_avg_status_txt", "Avg: Off")
 
                 # Peak detection: run on the in-band subarray (for zoom FFT, freqs/mags_display
                 # are already band-limited; for standard FFT, extract the band first)
@@ -1356,7 +1423,11 @@ def apply_fft_config():
         fft_settings["zoom_fft"] = dpg.get_value("cfg_zoom_fft")
         fft_settings["fft_avg"] = dpg.get_value("cfg_fft_avg")
         fft_settings["fft_avg_mode"] = dpg.get_value("cfg_fft_avg_mode")
-        fft_settings["fft_avg_alpha"] = dpg.get_value("cfg_fft_avg_alpha")
+        n_val = max(1, int(dpg.get_value("cfg_fft_avg_n") if dpg.does_item_exist("cfg_fft_avg_n") else 16))
+        fft_settings["fft_avg_n"] = n_val
+        fft_settings["fft_avg_alpha"] = 1.0 - (1.0 / float(n_val))
+        fft_settings["fft_avg_domain"] = dpg.get_value("cfg_fft_avg_domain") if dpg.does_item_exist("cfg_fft_avg_domain") else "Frequency Domain"
+        fft_settings["fft_avg_repeat"] = dpg.get_value("cfg_fft_avg_repeat") if dpg.does_item_exist("cfg_fft_avg_repeat") else False
         fft_settings["overlap"] = dpg.get_value("cfg_fft_overlap")
         fft_settings["amplitude_mode"] = dpg.get_value("cfg_amplitude_mode")
         fft_settings["zero_padding"] = dpg.get_value("cfg_zero_padding") if dpg.does_item_exist("cfg_zero_padding") else True
@@ -1364,16 +1435,9 @@ def apply_fft_config():
         
         # Manage visibility of averaging UI components
         avg_enabled = fft_settings["fft_avg"]
-        avg_mode = fft_settings["fft_avg_mode"]
         if avg_enabled:
             try: dpg.configure_item("avg_options_group", show=True)
             except Exception: pass
-            if avg_mode == "Exponential":
-                try: dpg.configure_item("cfg_fft_avg_alpha", show=True)
-                except Exception: pass
-            else:
-                try: dpg.configure_item("cfg_fft_avg_alpha", show=False)
-                except Exception: pass
         else:
             try: dpg.configure_item("avg_options_group", show=False)
             except Exception: pass
@@ -1720,14 +1784,26 @@ with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
             with dpg.group(horizontal=True):
                 dpg.add_checkbox(label="Interp Peaks", default_value=DEFAULT_INTERPOLATE_PEAKS, tag="cfg_interpolate_peaks", callback=lambda s,a: apply_fft_config())
 
-            with dpg.group(tag="avg_options_group", horizontal=True):
-                dpg.add_spacer(width=15)
-                dpg.add_text("Mode:")
-                dpg.add_combo(["Exponential", "Peak Hold", "Linear"], default_value="Exponential",
-                             width=110, tag="cfg_fft_avg_mode", callback=lambda s, a: apply_fft_config())
-                dpg.add_spacer(width=10)
-                dpg.add_slider_float(label="Alpha", min_value=0.0, max_value=0.95, default_value=0.8, 
-                                     tag="cfg_fft_avg_alpha", width=90, callback=lambda s, a: apply_fft_config())
+            with dpg.group(tag="avg_options_group"):
+                with dpg.group(horizontal=True):
+                    dpg.add_text("Mode:")
+                    dpg.add_combo(["Exponential", "Linear", "Peak Hold"], default_value="Exponential",
+                                 width=110, tag="cfg_fft_avg_mode", callback=lambda s, a: apply_fft_config())
+                    dpg.add_spacer(width=5)
+                    dpg.add_text("N:")
+                    dpg.add_input_int(default_value=16, width=50, tag="cfg_fft_avg_n", callback=lambda s, a: apply_fft_config(), step=0)
+
+                with dpg.group(horizontal=True):
+                    dpg.add_text("Domain:")
+                    dpg.add_combo(["Frequency Domain", "Time Domain"], default_value="Frequency Domain",
+                                 width=140, tag="cfg_fft_avg_domain", callback=lambda s, a: apply_fft_config())
+                    dpg.add_spacer(width=5)
+                    dpg.add_checkbox(label="Repeat", default_value=False, tag="cfg_fft_avg_repeat", callback=lambda s, a: apply_fft_config())
+
+                with dpg.group(horizontal=True):
+                    dpg.add_button(label="RESET AVG", tag="btn_reset_avg", callback=reset_averaging_callback, width=90)
+                    dpg.add_spacer(width=10)
+                    dpg.add_text("Avg: 0/16", tag="cfg_avg_status_txt", color=(100, 200, 255))
 
             with dpg.group(horizontal=True):
                 dpg.add_text("Amplitude Mode:", color=(180,180,180))
