@@ -1022,7 +1022,8 @@ def build_gui(service):
                         dpg.add_spacer(height=8)
                         
                         dpg.add_text("Editable JSON Payload:", color=(160, 160, 160))
-                        default_json = '{\n  "ssid": "WINSDC-8",\n  "pass": "123456789",\n  "broker": "mqtt://192.168.137.1:1883",\n  "udp_ip": "192.168.137.1",\n  "udp_port": 12345,\n  "meas_int": 60,\n  "str_dur": 10,\n  "idle_to": 30\n}'
+                        local_ip = _service.local_ip if _service else "127.0.0.1"
+                        default_json = f'{{\n  "ssid": "WINSDC-10",\n  "pass": "#1A2B3C4D#",\n  "broker": "mqtt://{local_ip}:1883",\n  "udp_ip": "{local_ip}",\n  "udp_port": 12345,\n  "meas_int": 60,\n  "str_dur": 10,\n  "idle_to": 30\n}}'
                         dpg.add_input_text(multiline=True, tag="txt_config_json", width=-1, height=220, default_value=default_json)
                         
                         dpg.add_spacer(height=12)
