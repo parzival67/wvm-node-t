@@ -10,7 +10,7 @@ from fleet_monitor.service import WVMService
 
 def main():
     parser = argparse.ArgumentParser(description="WVM Node Fleet Monitor & Controller Service")
-    parser.add_argument("--broker", default="192.168.137.1", help="MQTT Broker IP address")
+    parser.add_argument("--broker", default="127.0.0.1", help="MQTT Broker IP address")
     parser.add_argument("--port", type=int, default=1883, help="MQTT Broker Port")
     parser.add_argument("--udp-base", type=int, default=12345, help="Base UDP streaming port")
     parser.add_argument("--headless", action="store_true", help="Run in headless server mode without launching the DearPyGui window")

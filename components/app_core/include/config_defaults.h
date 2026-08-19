@@ -4,8 +4,8 @@
 // ===============================================
 // WIFI CONFIGURATION FALLBACKS
 // ===============================================
-#define DEFAULT_WIFI_SSID "WINSDC-8"
-#define DEFAULT_WIFI_PASSWORD "123456789"
+#define DEFAULT_WIFI_SSID "WINSDC-10"
+#define DEFAULT_WIFI_PASSWORD "#1A2B3C4D#"
 
 // Network config: if static IP is enabled
 #define DEFAULT_WIFI_USE_STATIC false
@@ -16,13 +16,13 @@
 // ===============================================
 // TRANSPORT/STREAMING CONFIGURATION
 // ===============================================
-#define DEFAULT_UDP_TARGET_IP "192.168.137.1"
+#define DEFAULT_UDP_TARGET_IP "192.168.68.51"
 #define DEFAULT_UDP_PORT 12345
 
 // ===============================================
 // MQTT CONFIGURATION
 // ===============================================
-#define DEFAULT_MQTT_BROKER_URL "mqtt://192.168.137.1:1883"
+#define DEFAULT_MQTT_BROKER_URL "mqtt://192.168.68.51:1883"
 #define DEFAULT_PASSKEY "SMPM"
 #define DEFAULT_MQTT_USER "CMTI"
 #define DEFAULT_MQTT_PASS "SMPM"

@@ -9,6 +9,7 @@
 #include "scheduler.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include <string.h>
 
 static const char *TAG = "MAIN";
 
@@ -25,6 +26,15 @@ void app_main(void) {
 
     // 2. Load system configurations
     nvs_config_load();
+
+    // Migration logic: update broker IP and UDP target IP to 192.168.68.51 if it still references the old IP range
+    if (strstr(g_device_config.mqtt_broker_url, "192.168.137.1") != NULL ||
+        strstr(g_device_config.udp_target_ip, "192.168.137.1") != NULL) {
+        ESP_LOGI(TAG, "Migrating network configuration to 192.168.68.51...");
+        strncpy(g_device_config.mqtt_broker_url, "mqtt://192.168.68.51:1883", sizeof(g_device_config.mqtt_broker_url) - 1);
+        strncpy(g_device_config.udp_target_ip, "192.168.68.51", sizeof(g_device_config.udp_target_ip) - 1);
+        nvs_config_save(&g_device_config);
+    }
 
     // 3. Initialize WiFi Manager
     wifi_manager_init();

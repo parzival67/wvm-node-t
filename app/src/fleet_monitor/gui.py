@@ -5,7 +5,7 @@ import threading
 # pyrefly: ignore [missing-import]
 import dearpygui.dearpygui as dpg
 
-DEFAULT_BROKER      = "192.168.137.1"
+DEFAULT_BROKER      = "127.0.0.1"
 DEFAULT_PORT        = 1883
 DEFAULT_BASE_UDP    = 12345
 
