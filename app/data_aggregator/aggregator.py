@@ -210,7 +210,7 @@ class VibrationDataAggregator:
     Fleet Coordinator: Subscribes to MQTT status, allocates UDP ingesters, 
     and manages active streams.
     """
-    def __init__(self, broker_ip="192.168.137.1", broker_port=1883, base_udp_port=12345):
+    def __init__(self, broker_ip="192.168.68.51", broker_port=1883, base_udp_port=12345):
         self.broker_ip = broker_ip
         self.broker_port = broker_port
         self.base_udp_port = base_udp_port
@@ -426,6 +426,6 @@ class VibrationDataAggregator:
             s.connect((target_ip, 1))
             return s.getsockname()[0]
         except Exception:
-            return "192.168.137.1"
+            return "192.168.68.51"
         finally:
             s.close()

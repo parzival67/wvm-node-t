@@ -105,6 +105,151 @@ static void mqtt_status_task(void *pvParameters) {
   }
 }
 
+#include "lwip/sockets.h"
+
+static void mqtt_manager_update_broker(const char *new_ip) {
+  char current_ip[64] = {0};
+  const char *start = strstr(g_device_config.mqtt_broker_url, "://");
+  if (start) {
+    start += 3;
+    const char *end = strchr(start, ':');
+    if (end) {
+      size_t len = end - start;
+      if (len < sizeof(current_ip)) {
+        strncpy(current_ip, start, len);
+      }
+    } else {
+      strncpy(current_ip, start, sizeof(current_ip) - 1);
+    }
+  }
+
+  if (strcmp(current_ip, new_ip) == 0) {
+    return;
+  }
+
+  ESP_LOGI(TAG, "New broker discovered: %s (Current: %s). Updating configuration...", new_ip, current_ip);
+
+  snprintf(g_device_config.mqtt_broker_url, sizeof(g_device_config.mqtt_broker_url), "mqtt://%s:1883", new_ip);
+  strncpy(g_device_config.udp_target_ip, new_ip, sizeof(g_device_config.udp_target_ip) - 1);
+  nvs_config_save(&g_device_config);
+
+  if (mqtt_client != NULL) {
+    ESP_LOGI(TAG, "Stopping MQTT client...");
+    esp_mqtt_client_stop(mqtt_client);
+    esp_mqtt_client_destroy(mqtt_client);
+    mqtt_client = NULL;
+    mqtt_connected = false;
+  }
+
+  ESP_LOGI(TAG, "Restarting MQTT client with new broker URI: %s", g_device_config.mqtt_broker_url);
+  esp_mqtt_client_config_t mqtt_cfg = {
+      .broker.address.uri = g_device_config.mqtt_broker_url,
+      .credentials.username = g_device_config.mqtt_user,
+      .credentials.authentication.password = g_device_config.mqtt_pass,
+  };
+  mqtt_client = esp_mqtt_client_init(&mqtt_cfg);
+  esp_mqtt_client_register_event(mqtt_client, ESP_EVENT_ANY_ID,
+                                 mqtt_event_handler, NULL);
+  esp_mqtt_client_start(mqtt_client);
+}
+
+#include "esp_netif.h"
+
+static bool is_ip_in_same_subnet(const char *broker_ip_str) {
+    esp_netif_ip_info_t ip_info;
+    esp_netif_t *netif = wifi_manager_get_netif();
+    if (!netif) {
+        return false;
+    }
+    if (esp_netif_get_ip_info(netif, &ip_info) != ESP_OK) {
+        return false;
+    }
+    
+    uint32_t broker_ip_addr = inet_addr(broker_ip_str);
+    if (broker_ip_addr == INADDR_NONE) {
+        return false;
+    }
+    
+    uint32_t esp_subnet = ip_info.ip.addr & ip_info.netmask.addr;
+    uint32_t broker_subnet = broker_ip_addr & ip_info.netmask.addr;
+    
+    return esp_subnet == broker_subnet;
+}
+
+static void mqtt_discovery_task(void *pvParameters) {
+  struct sockaddr_in addr;
+  int sock = -1;
+  char rx_buffer[128];
+
+  while (1) {
+    if (!wifi_manager_is_connected()) {
+      if (sock >= 0) {
+        close(sock);
+        sock = -1;
+      }
+      vTaskDelay(pdMS_TO_TICKS(1000));
+      continue;
+    }
+
+    if (sock < 0) {
+      sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
+      if (sock < 0) {
+        ESP_LOGE("MQTT_DISC", "Failed to create discovery socket");
+        vTaskDelay(pdMS_TO_TICKS(2000));
+        continue;
+      }
+
+      int reuse = 1;
+      setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+
+      memset(&addr, 0, sizeof(addr));
+      addr.sin_family = AF_INET;
+      addr.sin_port = htons(12344);
+      addr.sin_addr.s_addr = htonl(INADDR_ANY);
+
+      if (bind(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        ESP_LOGE("MQTT_DISC", "Failed to bind discovery socket");
+        close(sock);
+        sock = -1;
+        vTaskDelay(pdMS_TO_TICKS(2000));
+        continue;
+      }
+      ESP_LOGI("MQTT_DISC", "Listening for WVM broker UDP broadcasts on port 12344...");
+    }
+
+    struct sockaddr_in source_addr;
+    socklen_t socklen = sizeof(source_addr);
+    int len = recvfrom(sock, rx_buffer, sizeof(rx_buffer) - 1, 0,
+                       (struct sockaddr *)&source_addr, &socklen);
+
+    if (len < 0) {
+      ESP_LOGE("MQTT_DISC", "recvfrom failed on discovery socket");
+      close(sock);
+      sock = -1;
+      vTaskDelay(pdMS_TO_TICKS(2000));
+      continue;
+    }
+
+    rx_buffer[len] = '\0';
+    if (strncmp(rx_buffer, "WVM_BROKER:", 11) == 0) {
+      char *new_ip = rx_buffer + 11;
+      char *end = new_ip;
+      while (*end && *end != '\r' && *end != '\n' && *end != ' ') {
+        end++;
+      }
+      *end = '\0';
+
+      if (strlen(new_ip) > 0) {
+        if (is_ip_in_same_subnet(new_ip)) {
+          mqtt_manager_update_broker(new_ip);
+        } else {
+          ESP_LOGD("MQTT_DISC", "Ignoring broker IP from different subnet: %s", new_ip);
+        }
+      }
+    }
+  }
+}
+
 void mqtt_manager_init(void) {
   snprintf(topic_command, sizeof(topic_command), MQTT_TOPIC_COMMAND_TEMPLATE,
            g_device_config.machine_id);
@@ -128,4 +273,5 @@ void mqtt_manager_init(void) {
   esp_mqtt_client_start(mqtt_client);
 
   xTaskCreate(mqtt_status_task, "MQTTStatus", 4096, NULL, 2, NULL);
+  xTaskCreate(mqtt_discovery_task, "MQTTDiscovery", 4096, NULL, 3, NULL);
 }

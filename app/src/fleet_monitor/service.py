@@ -12,7 +12,7 @@ class WVMService:
     RECONNECT_DELAY_SEC = 5
     STALE_CHECK_INTERVAL_SEC = 10
 
-    def __init__(self, broker_ip="192.168.137.1", broker_port=1883, base_udp_port=12345, mqtt_user="", mqtt_pass=""):
+    def __init__(self, broker_ip="192.168.68.51", broker_port=1883, base_udp_port=12345, mqtt_user="", mqtt_pass=""):
         self.broker_ip = broker_ip
         self.broker_port = broker_port
         self.base_udp_port = base_udp_port
@@ -116,7 +116,7 @@ class WVMService:
             s.close()
 
         # Fallback
-        return "192.168.137.1"
+        return "192.168.68.51"
 
     # ------------------------------------------------------------------ #
     #  Lifecycle
@@ -133,6 +133,7 @@ class WVMService:
         # Background threads
         threading.Thread(target=self._metrics_loop, daemon=True, name="MetricsLoop").start()
         threading.Thread(target=self._stale_device_loop, daemon=True, name="StaleLoop").start()
+        threading.Thread(target=self._discovery_broadcast_loop, daemon=True, name="DiscoveryBroadcast").start()
 
     def stop(self):
         self._running = False
@@ -347,15 +348,30 @@ class WVMService:
         target_ip = dev.ip_address
         resolved_local_ip = self.local_ip
         if target_ip and target_ip != "—":
+            connected = False
             try:
                 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 s.connect((target_ip, 1))
                 ip = s.getsockname()[0]
                 s.close()
-                if ip != "127.0.0.1":
+                if ip and ip != "127.0.0.1":
                     resolved_local_ip = ip
+                    connected = True
             except Exception:
                 pass
+            
+            if not connected:
+                try:
+                    parts = target_ip.split('.')
+                    if len(parts) == 4:
+                        prefix = f"{parts[0]}.{parts[1]}.{parts[2]}."
+                        local_ips = self._get_all_local_ips()
+                        for ip in local_ips:
+                            if ip.startswith(prefix):
+                                resolved_local_ip = ip
+                                break
+                except Exception:
+                    pass
 
         self.log(f"[{device_name}] Sending start command targeting port {dev.udp_port}")
         self.publish_cmd(device_name, f"START {resolved_local_ip}:{dev.udp_port}")
@@ -452,6 +468,49 @@ class WVMService:
                         removed.append(name)
             for name in removed:
                 self.log(f"[STALE] '{name}' removed (no status for {WVMDevice.STALE_TIMEOUT_SEC}s)")
+
+    def _get_all_local_ips(self):
+        ips = set()
+        try:
+            hostname = socket.gethostname()
+            for ip in socket.gethostbyname_ex(hostname)[2]:
+                if not ip.startswith("127."):
+                    ips.add(ip)
+        except Exception:
+            pass
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect(("8.8.8.8", 80))
+            ips.add(s.getsockname()[0])
+            s.close()
+        except Exception:
+            pass
+        return list(ips)
+
+    def _discovery_broadcast_loop(self):
+        self.log(f"[DISCOVERY] Started UDP broker IP broadcast/unicast subnet sweep on port 12344.")
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        
+        while self._running:
+            try:
+                local_ips = self._get_all_local_ips()
+                for ip in local_ips:
+                    msg = f"WVM_BROKER:{ip}".encode('utf-8')
+                    # 1. Standard broadcast on this interface
+                    sock.sendto(msg, ('255.255.255.255', 12344))
+                    # 2. Subnet sweep (unicast to all IPs in the local /24 subnet for mobile hotspots)
+                    parts = ip.split('.')
+                    if len(parts) == 4:
+                        prefix = f"{parts[0]}.{parts[1]}.{parts[2]}."
+                        for i in range(1, 255):
+                            target_ip = f"{prefix}{i}"
+                            if target_ip != ip:
+                                sock.sendto(msg, (target_ip, 12344))
+            except Exception as e:
+                pass
+            time.sleep(3.0)
+        sock.close()
 
     def start_ota_server(self, directory):
         if self.ota_server:

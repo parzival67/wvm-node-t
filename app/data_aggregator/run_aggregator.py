@@ -12,7 +12,7 @@ import models.models  # Ensure models are registered
 from aggregator import VibrationDataAggregator
 
 def main():
-    broker_ip = os.getenv("MQTT_BROKER", "192.168.137.1")
+    broker_ip = os.getenv("MQTT_BROKER", "192.168.68.51")
     broker_port = int(os.getenv("MQTT_PORT", 1883))
     base_port = int(os.getenv("BASE_UDP_PORT", 12345))
     

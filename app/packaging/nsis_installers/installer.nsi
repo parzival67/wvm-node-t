@@ -9,7 +9,7 @@
 ; ===============================================
 
 !ifndef VERSION
-  !define VERSION "0.8"
+  !define VERSION "0.9"
 !endif
 
 Name "Wireless Vibration Monitor (WVM)"

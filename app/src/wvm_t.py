@@ -29,7 +29,7 @@ from tkinter import filedialog
 # ===============================================
 # CONFIG / DEFAULTS
 # ===============================================
-ESP_CONTROL_IP = "192.168.137.63"
+ESP_CONTROL_IP = "192.168.68.63"
 TCP_PORT       = 8888
 SELECTED_DEVICE_NAME = None
 
@@ -323,11 +323,33 @@ def detect_local_ip(target_ip):
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         s.connect((target_ip, 1))
-        return s.getsockname()[0]
+        ip = s.getsockname()[0]
+        if ip and ip != "127.0.0.1":
+            return ip
     except Exception:
-        return "192.168.137.1"
+        pass
     finally:
         s.close()
+        
+    try:
+        target_parts = target_ip.split('.')
+        if len(target_parts) == 4:
+            prefix = f"{target_parts[0]}.{target_parts[1]}.{target_parts[2]}."
+            local_ips = get_all_local_ips()
+            for ip in local_ips:
+                if ip.startswith(prefix):
+                    return ip
+    except Exception:
+        pass
+        
+    try:
+        local_ips = get_all_local_ips()
+        if local_ips:
+            return local_ips[0]
+    except Exception:
+        pass
+        
+    return "127.0.0.1"
 
 def find_device_name_by_ip(ip):
     with discovered_lock:
@@ -1288,7 +1310,7 @@ def axis_to_pixel(val, amin, amax, log):
 # GUI SETUP
 # ===============================================
 dpg.create_context()
-dpg.create_viewport(title="Wireless Vibration Monitor v0.8", width=1600, height=920, resizable=True)
+dpg.create_viewport(title="Wireless Vibration Monitor v0.9", width=1600, height=920, resizable=True)
 
 font_regular_path = resource_path(os.path.join("fonts", "JetBrainsMono-Regular.ttf"))
 font_bold_path = resource_path(os.path.join("fonts", "JetBrainsMono-Bold.ttf"))
@@ -1974,6 +1996,51 @@ threading.Thread(target=analysis_thread, daemon=True).start()
 
 conn_monitor_running = True
 threading.Thread(target=connection_monitor_thread, daemon=True).start()
+
+def get_all_local_ips():
+    ips = set()
+    try:
+        hostname = socket.gethostname()
+        for ip in socket.gethostbyname_ex(hostname)[2]:
+            if not ip.startswith("127."):
+                ips.add(ip)
+    except Exception:
+        pass
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ips.add(s.getsockname()[0])
+        s.close()
+    except Exception:
+        pass
+    return list(ips)
+
+def discovery_broadcast_thread():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    print("[DISCOVERY] Started UDP broker IP broadcast/unicast subnet sweep on port 12344")
+    
+    while True:
+        try:
+            local_ips = get_all_local_ips()
+            for ip in local_ips:
+                msg = f"WVM_BROKER:{ip}".encode('utf-8')
+                # 1. Standard broadcast
+                sock.sendto(msg, ('255.255.255.255', 12344))
+                # 2. Subnet sweep (unicast to all IPs in the local /24 subnet for mobile hotspots)
+                parts = ip.split('.')
+                if len(parts) == 4:
+                    prefix = f"{parts[0]}.{parts[1]}.{parts[2]}."
+                    for i in range(1, 255):
+                        target_ip = f"{prefix}{i}"
+                        if target_ip != ip:
+                            sock.sendto(msg, (target_ip, 12344))
+        except Exception:
+            pass
+        time.sleep(3.0)
+    sock.close()
+
+threading.Thread(target=discovery_broadcast_thread, daemon=True).start()
 
 update_sensitivity_display()
 update_freq_resolution()

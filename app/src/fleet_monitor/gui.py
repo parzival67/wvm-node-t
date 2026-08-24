@@ -72,7 +72,7 @@ def _cb_toggle_mqtt(sender, app_data):
     else:
         usr = dpg.get_value("mqtt_username_input").strip()
         pwd = dpg.get_value("mqtt_password_input")
-        if usr != "CMTI" or pwd != "SMPM":
+        if usr not in ("wvm_monitor", "CMTI") or pwd != "SMPM":
             dpg.set_value("lbl_mqtt_status", "AUTH FAILURE")
             dpg.configure_item("lbl_mqtt_status", color=(239, 68, 68))
             _service.log("MQTT connection aborted: Invalid MQTT Username or Password.")
@@ -449,6 +449,14 @@ def _cb_write_configs_confirmed(sender, app_data):
         return
 
     config_json = dpg.get_value("txt_config_json").strip()
+    
+    # Save the config locally to persist last used SSID/password/broker settings
+    try:
+        with open("gui_config.json", "w") as f:
+            f.write(config_json)
+        _service.log("[CONFIG] Saved configuration payload to gui_config.json")
+    except Exception as e:
+        _service.log(f"[CONFIG] Failed to save gui_config.json locally: {e}")
     targets = []
     global _known_devices_config
     for name in _known_devices_config:
@@ -778,6 +786,47 @@ def build_gui(service):
     _known_devices_config = set()
     service.log_callback = handle_log_line
 
+    import json
+    config_file_path = "gui_config.json"
+    loaded_config = None
+    default_json = ""
+    
+    if os.path.exists(config_file_path):
+        try:
+            with open(config_file_path, "r") as f:
+                default_json = f.read()
+            loaded_config = json.loads(default_json)
+        except Exception:
+            pass
+
+    local_ip = service.local_ip if service else "127.0.0.1"
+    
+    broker_ip = DEFAULT_BROKER
+    broker_port = DEFAULT_PORT
+    base_udp_port = DEFAULT_BASE_UDP
+    
+    if loaded_config:
+        broker_url = loaded_config.get("broker", "")
+        if "://" in broker_url:
+            broker_url = broker_url.split("://")[1]
+        if ":" in broker_url:
+            parts = broker_url.split(":")
+            broker_ip = parts[0]
+            try:
+                broker_port = int(parts[1])
+            except ValueError:
+                pass
+        elif broker_url:
+            broker_ip = broker_url
+        
+        try:
+            base_udp_port = int(loaded_config.get("udp_port", DEFAULT_BASE_UDP))
+        except ValueError:
+            pass
+
+    if not default_json:
+        default_json = f'{{\n  "ssid": "WINSDC-20",\n  "pass": "#1A2B3C4D#",\n  "broker": "mqtt://{local_ip}:1883",\n  "udp_ip": "{local_ip}",\n  "udp_port": 12345,\n  "meas_int": 60,\n  "str_dur": 10,\n  "idle_to": 30\n}}'
+
     dpg.create_context()
     dpg.create_viewport(
         title="WVM Multi-Device Fleet Manager",
@@ -902,23 +951,23 @@ def build_gui(service):
             with dpg.group(horizontal=True):
                 with dpg.group():
                     dpg.add_text("Broker IP", color=(160, 160, 160))
-                    dpg.add_input_text(default_value=DEFAULT_BROKER, tag="broker_input", width=135)
+                    dpg.add_input_text(default_value=broker_ip, tag="broker_input", width=135)
                 dpg.add_spacer(width=8)
                 with dpg.group():
                     dpg.add_text("Port", color=(160, 160, 160))
-                    dpg.add_input_int(default_value=DEFAULT_PORT, tag="port_input", step=0, width=60)
+                    dpg.add_input_int(default_value=broker_port, tag="port_input", step=0, width=60)
                 dpg.add_spacer(width=8)
                 with dpg.group():
                     dpg.add_text("Base UDP Port", color=(160, 160, 160))
-                    dpg.add_input_int(default_value=DEFAULT_BASE_UDP, tag="udp_port_input", step=0, width=75)
+                    dpg.add_input_int(default_value=base_udp_port, tag="udp_port_input", step=0, width=75)
                 dpg.add_spacer(width=8)
                 with dpg.group():
                     dpg.add_text("MQTT Username", color=(160, 160, 160))
-                    dpg.add_input_text(default_value="", tag="mqtt_username_input", width=110)
+                    dpg.add_input_text(default_value="wvm_monitor", tag="mqtt_username_input", width=110)
                 dpg.add_spacer(width=8)
                 with dpg.group():
                     dpg.add_text("MQTT Password", color=(160, 160, 160))
-                    dpg.add_input_text(default_value="", tag="mqtt_password_input", password=True, width=110)
+                    dpg.add_input_text(default_value="SMPM", tag="mqtt_password_input", password=True, width=110)
                 dpg.add_spacer(width=16)
                 with dpg.group():
                     dpg.add_text("MQTT", color=(160, 160, 160))
@@ -1022,8 +1071,6 @@ def build_gui(service):
                         dpg.add_spacer(height=8)
                         
                         dpg.add_text("Editable JSON Payload:", color=(160, 160, 160))
-                        local_ip = _service.local_ip if _service else "127.0.0.1"
-                        default_json = f'{{\n  "ssid": "WINSDC-10",\n  "pass": "#1A2B3C4D#",\n  "broker": "mqtt://{local_ip}:1883",\n  "udp_ip": "{local_ip}",\n  "udp_port": 12345,\n  "meas_int": 60,\n  "str_dur": 10,\n  "idle_to": 30\n}}'
                         dpg.add_input_text(multiline=True, tag="txt_config_json", width=-1, height=220, default_value=default_json)
                         
                         dpg.add_spacer(height=12)
@@ -1083,4 +1130,9 @@ def build_gui(service):
     dpg.set_primary_window("main", True)
     dpg.setup_dearpygui()
     dpg.show_viewport()
+    
+    # Auto-connect if a saved configuration is loaded
+    if loaded_config:
+        _cb_toggle_mqtt(None, None)
+        
     dpg.set_primary_window("main", True)

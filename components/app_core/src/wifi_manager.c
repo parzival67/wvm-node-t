@@ -31,6 +31,9 @@ static void event_handler(void *arg, esp_event_base_t event_base,
 }
 
 static void wifi_reconnect_task(void *pvParameters) {
+    int attempts = 0;
+    int profile_idx = 0; // 0 = NVS, 1 = Config defaults
+
     while (1) {
         if (!wifi_connected) {
             // Blink LED 5 times (total 5s delay) to slow down reconnection attempts
@@ -42,10 +45,37 @@ static void wifi_reconnect_task(void *pvParameters) {
             }
 
             if (!wifi_connected) {
+                attempts++;
+                if (attempts >= 3) {
+                    attempts = 0;
+                    profile_idx = (profile_idx + 1) % 2;
+                    
+                    wifi_config_t wifi_config;
+                    memset(&wifi_config, 0, sizeof(wifi_config));
+                    wifi_config.sta.threshold.authmode = WIFI_AUTH_OPEN;
+                    wifi_config.sta.pmf_cfg.capable = true;
+                    
+                    if (profile_idx == 0) {
+                        strncpy((char *)wifi_config.sta.ssid, g_device_config.wifi_ssid, sizeof(wifi_config.sta.ssid) - 1);
+                        strncpy((char *)wifi_config.sta.password, g_device_config.wifi_pass, sizeof(wifi_config.sta.password) - 1);
+                        ESP_LOGW(TAG, "Reconnection failed. Switching to profile 1 (NVS): '%s'", (char *)wifi_config.sta.ssid);
+                    } else {
+                        strncpy((char *)wifi_config.sta.ssid, DEFAULT_WIFI_SSID, sizeof(wifi_config.sta.ssid) - 1);
+                        strncpy((char *)wifi_config.sta.password, DEFAULT_WIFI_PASSWORD, sizeof(wifi_config.sta.password) - 1);
+                        ESP_LOGW(TAG, "Reconnection failed. Switching to profile 2 (Defaults): '%s'", (char *)wifi_config.sta.ssid);
+                    }
+                    
+                    esp_wifi_disconnect();
+                    esp_wifi_set_config(WIFI_IF_STA, &wifi_config);
+                }
+                
                 ESP_LOGI(TAG, "Attempting reconnect...");
                 esp_wifi_connect();
             }
         } else {
+            // Reset state when connected
+            attempts = 0;
+            profile_idx = 0;
             // Solid ON when connected, yielding to save CPU
             gpio_set_level(LED_BUILTIN, 0);
             vTaskDelay(pdMS_TO_TICKS(5000));
@@ -166,4 +196,8 @@ esp_err_t wifi_manager_get_ip_str(char *ip_str, size_t max_len) {
         }
     }
     return err;
+}
+
+esp_netif_t *wifi_manager_get_netif(void) {
+    return sta_netif;
 }

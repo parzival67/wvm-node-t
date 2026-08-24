@@ -1,0 +1,10 @@
+{
+  "ssid": "WINSDC-20",
+  "pass": "#1A2B3C4D#",
+  "broker": "mqtt://172.18.100.29:1883",
+  "udp_ip": "172.18.100.29",
+  "udp_port": 12345,
+  "meas_int": 60,
+  "str_dur": 10,
+  "idle_to": 30
+}
