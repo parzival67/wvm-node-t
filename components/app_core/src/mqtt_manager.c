@@ -96,12 +96,12 @@ void mqtt_manager_publish_ota_status(const char *state, int progress) {
 
 static void mqtt_status_task(void *pvParameters) {
   while (1) {
-    if (mqtt_connected) {
+    if (mqtt_connected && mqtt_client != NULL) {
       const char *state = device_manager_get_state_string();
       int rssi = wifi_manager_get_rssi();
       mqtt_manager_publish_status(state, rssi);
     }
-    vTaskDelay(pdMS_TO_TICKS(10000));
+    vTaskDelay(pdMS_TO_TICKS(15000));
   }
 }
 
@@ -151,6 +151,10 @@ static void mqtt_manager_update_broker(const char *new_ip) {
       .broker.address.uri = g_device_config.mqtt_broker_url,
       .credentials.username = g_device_config.mqtt_user,
       .credentials.authentication.password = g_device_config.mqtt_pass,
+      .session.keepalive = 60,
+      .session.disable_clean_session = false,
+      .network.reconnect_timeout_ms = 2000,
+      .network.timeout_ms = 10000,
   };
   mqtt_client = esp_mqtt_client_init(&mqtt_cfg);
   esp_mqtt_client_register_event(mqtt_client, ESP_EVENT_ANY_ID,
@@ -270,6 +274,10 @@ void mqtt_manager_init(void) {
       .broker.address.uri = g_device_config.mqtt_broker_url,
       .credentials.username = g_device_config.mqtt_user,
       .credentials.authentication.password = g_device_config.mqtt_pass,
+      .session.keepalive = 60,
+      .session.disable_clean_session = false,
+      .network.reconnect_timeout_ms = 2000,
+      .network.timeout_ms = 10000,
   };
 
   mqtt_client = esp_mqtt_client_init(&mqtt_cfg);
