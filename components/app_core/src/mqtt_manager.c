@@ -108,6 +108,11 @@ static void mqtt_status_task(void *pvParameters) {
 #include "lwip/sockets.h"
 
 static void mqtt_manager_update_broker(const char *new_ip) {
+  if (new_ip == NULL || strlen(new_ip) >= 46) {
+    ESP_LOGE(TAG, "Invalid broker IP/host length");
+    return;
+  }
+
   char current_ip[64] = {0};
   const char *start = strstr(g_device_config.mqtt_broker_url, "://");
   if (start) {
@@ -129,7 +134,7 @@ static void mqtt_manager_update_broker(const char *new_ip) {
 
   ESP_LOGI(TAG, "New broker discovered: %s (Current: %s). Updating configuration...", new_ip, current_ip);
 
-  snprintf(g_device_config.mqtt_broker_url, sizeof(g_device_config.mqtt_broker_url), "mqtt://%s:1883", new_ip);
+  snprintf(g_device_config.mqtt_broker_url, sizeof(g_device_config.mqtt_broker_url), "mqtt://%.45s:1883", new_ip);
   strncpy(g_device_config.udp_target_ip, new_ip, sizeof(g_device_config.udp_target_ip) - 1);
   nvs_config_save(&g_device_config);
 
