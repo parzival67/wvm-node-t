@@ -1,81 +1,96 @@
+import os
+import asyncio
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import text
+from loguru import logger
 
-from routers import machine, master_table, checkpoint, record, defects
 from db import engine, Base
-from models.models import Machine, MasterTable, Checkpoint, Record
+from config import (
+    MQTT_BROKER,
+    MQTT_PORT,
+    BASE_UDP_PORT,
+    MQTT_PASSKEY,
+    MEASUREMENT_INTERVAL_SEC,
+    SAMPLE_DURATION_SEC,
+    MEASUREMENT_AXIS,
+    AUTO_SCHEDULER_ENABLED
+)
+from models.models import Machine, MasterTable, Checkpoint, Record, TrendMetric, WaveformChunk
+from routers import (
+    machine,
+    master_table,
+    checkpoint,
+    record,
+    trends,
+    waveforms,
+    devices,
+    defects,
+    stream_ws
+)
+from aggregator import VibrationDataAggregator
 
 app = FastAPI(
-    title="CMF Vibration API",
-    description="API for CMF Vibration monitoring system",
-    version="1.0.0"
+    title="WVM Shopfloor Vibration Edge Gateway Daemon",
+    description="Edge aggregation daemon and REST/WebSocket API for automated multi-sensor vibration monitoring (10-minute periodic single-axis sampling).",
+    version="2.0.0"
 )
-
-
-import os
-from sqlalchemy import text
-from aggregator import VibrationDataAggregator
 
 aggregator = None
 
-# Create tables on startup
+
 @app.on_event("startup")
 def startup_event():
-    # 1. Standard tables creation
+    # 1. Create standard relational tables
     Base.metadata.create_all(bind=engine)
     
-    # 2. TimescaleDB initialization DDL
+    # 2. TimescaleDB hypertable setup (optional acceleration)
     try:
         with engine.begin() as conn:
-            # Enable timescaledb extension
             conn.execute(text("CREATE EXTENSION IF NOT EXISTS timescaledb CASCADE;"))
             
-            # Check if record table is hypertable
-            check_hypertable = conn.execute(text(
-                "SELECT * FROM timescaledb_information.hypertables WHERE hypertable_name = 'record';"
+            check_trend_hypertable = conn.execute(text(
+                "SELECT * FROM timescaledb_information.hypertables WHERE hypertable_name = 'trend_metric';"
             )).fetchone()
             
-            if not check_hypertable:
-                print("TimescaleDB: Converting 'record' table to hypertable...")
-                # Convert
+            if not check_trend_hypertable:
+                logger.info("TimescaleDB: Converting 'trend_metric' table to hypertable...")
                 conn.execute(text(
-                    "SELECT create_hypertable('record', 'timestamp', chunk_time_interval => INTERVAL '1 hour', if_not_exists => TRUE);"
+                    "SELECT create_hypertable('trend_metric', 'timestamp', chunk_time_interval => INTERVAL '1 day', if_not_exists => TRUE);"
                 ))
-                
-                # Composite index
                 conn.execute(text(
-                    "CREATE INDEX IF NOT EXISTS idx_record_checkpoint_time ON record (checkpoint_id, timestamp DESC);"
+                    "CREATE INDEX IF NOT EXISTS idx_trend_checkpoint_time ON trend_metric (checkpoint_id, timestamp DESC);"
                 ))
-                
-                # Setup compression
-                conn.execute(text(
-                    "ALTER TABLE record SET ("
-                    "   timescaledb.compress,"
-                    "   timescaledb.compress_segmentby = 'checkpoint_id',"
-                    "   timescaledb.compress_orderby = 'timestamp ASC'"
-                    ");"
-                ))
-                
-                # Add compression policy (compress data older than 2 hours)
-                conn.execute(text(
-                    "SELECT add_compression_policy('record', INTERVAL '2 hours', if_not_exists => TRUE);"
-                ))
-                print("TimescaleDB: Hypertable setup and compression policy configured successfully.")
     except Exception as e:
-        print(f"TimescaleDB initialization warning: {e}. Ensure you are using a TimescaleDB-enabled PostgreSQL database.")
+        logger.warning(f"TimescaleDB notice: {e} (Standard PostgreSQL mode active)")
 
-    # 3. Start Vibration Data Aggregator
+    # 3. Start Vibration Data Aggregator & Automated Scheduler
     global aggregator
-    broker_ip = os.getenv("MQTT_BROKER", "192.168.68.51")
-    broker_port = int(os.getenv("MQTT_PORT", 1883))
-    base_port = int(os.getenv("BASE_UDP_PORT", 12345))
     
+    loop = asyncio.get_event_loop()
+    def live_broadcast_cb(device_name, payload):
+        try:
+            asyncio.run_coroutine_threadsafe(
+                stream_ws.ws_manager.broadcast_to_device(device_name, payload),
+                loop
+            )
+        except Exception:
+            pass
+
     aggregator = VibrationDataAggregator(
-        broker_ip=broker_ip,
-        broker_port=broker_port,
-        base_udp_port=base_port
+        broker_ip=MQTT_BROKER,
+        broker_port=MQTT_PORT,
+        base_udp_port=BASE_UDP_PORT,
+        passkey=MQTT_PASSKEY,
+        interval_sec=MEASUREMENT_INTERVAL_SEC,
+        duration_sec=SAMPLE_DURATION_SEC,
+        axis=MEASUREMENT_AXIS,
+        scheduler_enabled=AUTO_SCHEDULER_ENABLED
     )
     aggregator.start()
+    
+    devices.set_aggregator(aggregator)
+    logger.info("Edge Gateway Daemon initialized and running.")
 
 
 @app.on_event("shutdown")
@@ -83,6 +98,7 @@ def shutdown_event():
     global aggregator
     if aggregator:
         aggregator.stop()
+        logger.info("Edge Gateway Daemon stopped.")
 
 
 # CORS middleware configuration
@@ -94,23 +110,41 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Include routers
+# Include all API routers
+app.include_router(devices.router)
+app.include_router(trends.router)
+app.include_router(waveforms.router)
+app.include_router(defects.router)
 app.include_router(machine.router)
 app.include_router(master_table.router)
 app.include_router(checkpoint.router)
 app.include_router(record.router)
-app.include_router(defects.router)
+app.include_router(stream_ws.router)
 
 
 @app.get("/")
 def root():
+    scheduler_status = aggregator.get_scheduler_status() if aggregator else {}
     return {
-        "message": "CMF Vibration API",
-        "version": "1.0.0",
-        "docs": "/docs"
+        "service": "WVM Shopfloor Vibration Edge Gateway Daemon",
+        "version": "2.0.0",
+        "scheduler": scheduler_status,
+        "endpoints": {
+            "docs": "/docs",
+            "fleet_devices": "/devices",
+            "scheduler_status": "/devices/scheduler",
+            "trigger_sampling_now": "/devices/scheduler/trigger (POST)",
+            "trends": "/trends/checkpoint/{checkpoint_id}",
+            "waveforms": "/waveforms/checkpoint/{checkpoint_id}/latest/samples",
+            "defects": "/defects/machine/{machine_id}",
+            "websocket_live": "/ws/live/{device_id}"
+        }
     }
 
 
 @app.get("/health")
 def health_check():
-    return {"status": "healthy"}
+    return {
+        "status": "healthy",
+        "aggregator_active": aggregator is not None and aggregator._running
+    }
