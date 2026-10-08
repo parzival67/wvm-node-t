@@ -159,8 +159,8 @@ CURRENT_FS = "4"
 
 MAX_POINTS  = 300000
 DT          = 1.0 / 26666.666
-VIEW_WINDOW = 1.5
-PLOT_POINT_BUDGET = 1200
+VIEW_WINDOW = 1.0
+PLOT_POINT_BUDGET = 2400
 
 DEFAULT_AXIS = "Z"
 DEFAULT_FFT_SIZE = 16384
@@ -200,7 +200,7 @@ global_time = 0.0
 total_samples_received = 0
 lost_packets_counter = 0
 
-PACK_FORMAT = "<L1024hHQB"
+PACK_FORMAT = "<L600hHQB"
 PACK_SIZE   = struct.calcsize(PACK_FORMAT)
 unpack_fn   = struct.Struct(PACK_FORMAT).unpack
 
@@ -610,9 +610,9 @@ def udp_thread():
     global last_udp_time, lost_packets_counter
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    # Enlarge OS receive buffer to 512KB for burst tolerance
+    # Enlarge OS receive buffer to 2MB for ultra-low latency & zero loss
     try:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 524288)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2048 * 1024)
         actual = sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
         print(f"[UDP] SO_RCVBUF set to {actual} bytes")
     except Exception as e:
@@ -623,7 +623,7 @@ def udp_thread():
 
     expected_seq = None
     reorder_buffer = {}
-    MAX_REORDER_BUF = 16
+    MAX_REORDER_BUF = 256
 
     last_seqs = deque(maxlen=5)
     seq_check_bypassed = False
@@ -728,16 +728,15 @@ def processing_thread():
     global global_time, CURRENT_FS, total_samples_received
     global saturation_detected, saturation_last_time, saturation_max_raw
     global recording_active, recording_data, recording_axis
-    B = 1024
+    B = 200
     BATCH_DRAIN_MAX = 64
-    print("[PROC] Ready")
+    print("[PROC] Ready for 3-Channel Live Streaming")
 
     with data_lock:
         lost_samples_deque.clear()
         lost_samples_deque.extend([False] * len(t_data))
 
     while True:
-        # Batch-drain: pull up to BATCH_DRAIN_MAX items at once to reduce lock overhead
         items = []
         try:
             item = data_queue.get(timeout=1.0)
@@ -745,7 +744,6 @@ def processing_thread():
         except queue.Empty:
             continue
 
-        # Drain remaining items without blocking
         for _ in range(BATCH_DRAIN_MAX - 1):
             try:
                 items.append(data_queue.get_nowait())
@@ -753,13 +751,10 @@ def processing_thread():
                 break
 
         try:
-            # Get current GUI axis once for the entire batch
-            with analysis_lock:
-                current_gui_axis = fft_settings["axis"]
-
-            # Pre-allocate batch accumulators
             batch_times = []
-            batch_data = []
+            batch_x = []
+            batch_y = []
+            batch_z = []
             batch_lost = []
             batch_sample_count = 0
             batch_time_base = global_time
@@ -771,20 +766,13 @@ def processing_thread():
                     # Lost packet placeholder: append zeros
                     for i in range(B):
                         batch_times.append(batch_time_base + batch_sample_count * DT + i * DT)
-                    batch_data.extend([0.0] * B)
+                    batch_x.extend([0.0] * B)
+                    batch_y.extend([0.0] * B)
+                    batch_z.extend([0.0] * B)
                     batch_lost.extend([True] * B)
                     batch_sample_count += B
                     continue
 
-                # Parse axis character from the incoming packet
-                packet_axis_char = chr(axis_raw) if axis_raw in (ord('X'), ord('Y'), ord('Z')) else 'X'
-
-                # Discard the packet if its axis doesn't match the current GUI axis
-                # (This handles late/buffered packets during axis transitions)
-                if packet_axis_char != current_gui_axis:
-                    continue
-
-                # Dynamic scaling matching microcontroller state
                 fs_val = str(fs_raw)
                 if fs_val in FS_RANGES:
                     sensitivity = FS_RANGES[fs_val]
@@ -799,11 +787,11 @@ def processing_thread():
                 else:
                     sensitivity = FS_RANGES.get(CURRENT_FS, 0.000122)
 
-                # Vectorized numpy scaling instead of Python generator
-                raw_arr = np.array(raw, dtype=np.int16)
-                arr = raw_arr.astype(np.float64) * sensitivity
+                raw_arr = np.array(raw, dtype=np.int16).reshape(-1, 3)
+                x_arr = raw_arr[:, 0].astype(np.float64) * sensitivity
+                y_arr = raw_arr[:, 1].astype(np.float64) * sensitivity
+                z_arr = raw_arr[:, 2].astype(np.float64) * sensitivity
 
-                # ADC saturation detection: flag if any raw sample exceeds 97.7% of int16 range
                 max_abs_raw = int(np.max(np.abs(raw_arr)))
                 if max_abs_raw > 32000:
                     saturation_detected = True
@@ -812,32 +800,23 @@ def processing_thread():
 
                 for i in range(B):
                     batch_times.append(batch_time_base + batch_sample_count * DT + i * DT)
-                batch_data.extend(arr.tolist())
+                batch_x.extend(x_arr.tolist())
+                batch_y.extend(y_arr.tolist())
+                batch_z.extend(z_arr.tolist())
                 batch_lost.extend([False] * B)
                 batch_sample_count += B
 
-            # Commit the entire batch to shared buffers under a single lock acquisition
             if batch_sample_count > 0:
-                if recording_active:
-                    with analysis_lock:
-                        cur_rms = signal_metrics.get("rms", 0.0)
-                        cur_peak = signal_metrics.get("peak", 0.0)
-                        cur_freq = fft_peaks[0][0] if (fft_peaks and len(fft_peaks) > 0) else 0.0
-                    with record_lock:
-                        for t_val, d_val in zip(batch_times, batch_data):
-                            recording_data.append((t_val, d_val, cur_freq, cur_rms, cur_peak))
                 with data_lock:
-                    if current_gui_axis == "X":
-                        x_data.extend(batch_data)
-                    elif current_gui_axis == "Y":
-                        y_data.extend(batch_data)
-                    elif current_gui_axis == "Z":
-                        z_data.extend(batch_data)
+                    x_data.extend(batch_x)
+                    y_data.extend(batch_y)
+                    z_data.extend(batch_z)
                     t_data.extend(batch_times)
                     lost_samples_deque.extend(batch_lost)
                     global_time = batch_time_base + batch_sample_count * DT
                     total_samples_received += batch_sample_count
         except Exception as e:
+            print(f"[PROC ERROR] {e}")
             print(f"[PROC ERROR] {e}")
 
 # ===============================================
@@ -1762,9 +1741,9 @@ with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
             dpg.add_spacer(height=5)
             with dpg.group(horizontal=True):
                 dpg.add_checkbox(label="Time Autoscale", default_value=False, tag="time_autoscale", callback=time_autoscale_changed)
-                dpg.add_spacer(width=10)
+                dpg.add_spacer(width=15)
                 dpg.add_text("Window:", color=(180,180,180))
-                dpg.add_slider_float(default_value=VIEW_WINDOW, min_value=0.01, max_value=5.0, width=100, tag="time_window_slider", format="%.1fs")
+                dpg.add_slider_float(default_value=VIEW_WINDOW, min_value=0.1, max_value=5.0, width=100, tag="time_window_slider", format="%.2fs")
 
             with dpg.group(horizontal=True, tag="time_limits_group"):
                 dpg.add_text("min:")
@@ -2156,7 +2135,18 @@ while dpg.is_dearpygui_running():
                 last_plot_update = now
                 req = int(min(t_len, max(2, view_window / DT)))
                 t_list = list(t_data)[-req:]
-                d_list = list(data_src)[-req:]
+                d_raw = list(data_src)[-req:]
+                if d_raw:
+                    d_arr = np.array(d_raw)
+                    std_val = np.std(d_arr)
+                    if std_val > 0.05:
+                        dc_val = np.mean(d_arr)
+                        d_ac = (d_arr - dc_val) / np.sqrt(2.0)
+                        d_list = d_ac.tolist()
+                    else:
+                        d_list = d_raw
+                else:
+                    d_list = []
             else:
                 t_list, d_list = [], []
         

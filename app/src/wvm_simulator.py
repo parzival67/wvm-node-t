@@ -28,8 +28,8 @@ DEFAULT_MQTT_BROKER = "127.0.0.1"
 DEFAULT_MQTT_PORT = 1883
 SAMPLING_RATE = 26666.666  # Hz (matches DT = 1.0 / 26666.666)
 DT = 1.0 / SAMPLING_RATE
-SAMPLES_PER_PACKET = 1024
-PACKET_DURATION = SAMPLES_PER_PACKET / SAMPLING_RATE  # ~38.4 ms
+SAMPLES_PER_PACKET = 200
+PACKET_DURATION = SAMPLES_PER_PACKET / SAMPLING_RATE  # ~7.5 ms
 
 broker_ip = DEFAULT_MQTT_BROKER
 broker_port = DEFAULT_MQTT_PORT
@@ -145,20 +145,27 @@ def streamer_thread_fn():
             axis = active_axis
             fs = fs_range
             
-        vibration = generate_samples(axis, SAMPLES_PER_PACKET, sample_index)
+        vib_x = generate_samples("X", SAMPLES_PER_PACKET, sample_index)
+        vib_y = generate_samples("Y", SAMPLES_PER_PACKET, sample_index)
+        vib_z = generate_samples("Z", SAMPLES_PER_PACKET, sample_index)
         sample_index += SAMPLES_PER_PACKET
-        
+
         sensitivity = FS_RANGES.get(str(fs), 0.000122)
-        raw_vals = np.clip(vibration / sensitivity, -32768, 32767).astype(np.int16)
-        
+        raw_x = np.clip(vib_x / sensitivity, -32768, 32767).astype(np.int16)
+        raw_y = np.clip(vib_y / sensitivity, -32768, 32767).astype(np.int16)
+        raw_z = np.clip(vib_z / sensitivity, -32768, 32767).astype(np.int16)
+
+        # Interleave X, Y, Z: [X0, Y0, Z0, X1, Y1, Z1, ...]
+        raw_interleaved = np.column_stack((raw_x, raw_y, raw_z)).ravel()
+
         timestamp_us = int(time.time() * 1e6)
-        packet_axis_byte = ord(axis)
-        
+        packet_axis_byte = ord('A')  # 'A' = All 3 channels
+
         try:
             packet = struct.pack(
-                f"<L{SAMPLES_PER_PACKET}hHQB",
+                f"<L600hHQB",
                 seq_counter,
-                *raw_vals,
+                *raw_interleaved,
                 int(fs),
                 timestamp_us,
                 packet_axis_byte

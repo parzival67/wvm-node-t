@@ -52,11 +52,19 @@ static float g_cal_offset_z_mg = 0;
 #define FIFO_BATCH_SIZE 256
 
 typedef struct __attribute__((packed)) {
+  int16_t x;
+  int16_t y;
+  int16_t z;
+} acq_sample_3ch_t;
+
+#define SAMPLES_PER_PACKET 200
+
+typedef struct __attribute__((packed)) {
   uint32_t seq;
-  int16_t data[1024];
+  acq_sample_3ch_t data[SAMPLES_PER_PACKET];
   uint16_t full_scale_g; // Active FS range sent to GUI (2, 4, 8, or 16)
   uint64_t timestamp_us;
-  uint8_t axis;
+  uint8_t axis; // 'A' = All 3 axes
 } fifo_packet_t;
 
 static iis3dwb_fifo_out_raw_t g_raw_fifo[FIFO_BATCH_SIZE];
@@ -131,7 +139,7 @@ void acquisition_init(void) {
   ESP_LOGI(TAG, "Loaded full-scale: +/-%dg", saved_fs);
 
   g_last_activity_us = esp_timer_get_time();
-  fifo_queue = xQueueCreate(32, sizeof(fifo_packet_t));
+  fifo_queue = xQueueCreate(128, sizeof(fifo_packet_t));
 
   // Start background FreeRTOS tasks
   extern void sensor_task(void *pvParameters);
@@ -157,7 +165,7 @@ void acquisition_start_streaming(const char *target_ip, uint16_t target_port) {
     if (udp_sock < 0) {
       ESP_LOGE(TAG, "Failed to create UDP socket!");
     } else {
-      int sndbuf = 32768;
+      int sndbuf = 65536;
       setsockopt(udp_sock, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
       ESP_LOGI(TAG, "Created UDP socket: fd=%d", udp_sock);
     }
@@ -226,19 +234,11 @@ uint8_t acquisition_get_full_scale(void) { return fs_to_int(g_full_scale); }
 
 void acquisition_set_axis(acq_axis_t axis) {
   g_selected_axis = axis;
-  ESP_LOGI(TAG, "Acquisition axis changed to: %c", acquisition_get_axis_char());
+  ESP_LOGI(TAG, "Acquisition set to 3-axis mode ('A')");
 }
 
 char acquisition_get_axis_char(void) {
-  switch (g_selected_axis) {
-  case ACQ_AXIS_X:
-    return 'X';
-  case ACQ_AXIS_Y:
-    return 'Y';
-  case ACQ_AXIS_Z:
-    return 'Z';
-  }
-  return 'X';
+  return 'A';
 }
 
 uint32_t acquisition_get_overrun_count(void) { return g_fifo_overrun_count; }
@@ -413,7 +413,7 @@ acq_calibration_result_t acquisition_perform_calibration(void) {
 // ----------------------------------------------------
 void sensor_task(void *pvParameters) {
   stmdev_ctx_t *ctx = (stmdev_ctx_t *)pvParameters;
-  static int16_t accum_buf[1024];
+  static acq_sample_3ch_t accum_buf[SAMPLES_PER_PACKET];
   static uint16_t accum_count = 0;
   static uint32_t packet_seq = 0;
   static fifo_packet_t pkt_buf[2];
@@ -422,8 +422,6 @@ void sensor_task(void *pvParameters) {
   while (1) {
     if (!streaming_enabled || !wifi_manager_is_connected()) {
       accum_count = 0;
-      // Wait for immediate wakeup notification when streaming starts, or
-      // timeout
       ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(200));
       continue;
     }
@@ -447,38 +445,27 @@ void sensor_task(void *pvParameters) {
       continue;
     }
 
-    // Only read when we have a reasonable amount of data (>= 128 samples) to
-    // avoid high SPI polling overhead
-    if (level >= 128) {
+    if (level >= 64) {
       uint16_t to_read = (level > FIFO_BATCH_SIZE) ? FIFO_BATCH_SIZE : level;
       if (iis3dwb_fifo_out_multi_raw_get(ctx, g_raw_fifo, to_read) == 0) {
         uint64_t t2 = esp_timer_get_time();
-        acq_axis_t current_axis = g_selected_axis;
 
         for (uint16_t i = 0; i < to_read; i++) {
-          int16_t sample = 0;
-          if (current_axis == ACQ_AXIS_X) {
-            sample =
-                (int16_t)(g_raw_fifo[i].data[1] << 8 | g_raw_fifo[i].data[0]);
-          } else if (current_axis == ACQ_AXIS_Y) {
-            sample =
-                (int16_t)(g_raw_fifo[i].data[3] << 8 | g_raw_fifo[i].data[2]);
-          } else {
-            sample =
-                (int16_t)(g_raw_fifo[i].data[5] << 8 | g_raw_fifo[i].data[4]);
-          }
+          accum_buf[accum_count].x =
+              (int16_t)(g_raw_fifo[i].data[1] << 8 | g_raw_fifo[i].data[0]);
+          accum_buf[accum_count].y =
+              (int16_t)(g_raw_fifo[i].data[3] << 8 | g_raw_fifo[i].data[2]);
+          accum_buf[accum_count].z =
+              (int16_t)(g_raw_fifo[i].data[5] << 8 | g_raw_fifo[i].data[4]);
+          accum_count++;
 
-          accum_buf[accum_count++] = sample;
-
-          if (accum_count >= 1024) {
+          if (accum_count >= SAMPLES_PER_PACKET) {
             fifo_packet_t *pkt = &pkt_buf[pkt_idx];
             pkt->seq = packet_seq++;
             memcpy(pkt->data, accum_buf, sizeof(pkt->data));
             pkt->full_scale_g = (uint16_t)fs_to_int(g_full_scale);
             pkt->timestamp_us = t2;
-            pkt->axis = (current_axis == ACQ_AXIS_X)
-                            ? 'X'
-                            : ((current_axis == ACQ_AXIS_Y) ? 'Y' : 'Z');
+            pkt->axis = 'A'; // 'A' = All 3 axes
 
             if (xQueueSend(fifo_queue, pkt, 0) != pdPASS) {
               // Queue full, packet dropped
@@ -492,8 +479,7 @@ void sensor_task(void *pvParameters) {
       }
       taskYIELD();
     } else {
-      // Sleep for 5ms to wait for more data to accumulate
-      vTaskDelay(pdMS_TO_TICKS(5));
+      vTaskDelay(pdMS_TO_TICKS(2));
     }
   }
 }

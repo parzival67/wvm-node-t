@@ -49,9 +49,9 @@ FS_RANGES = {
 DEFAULT_SENSITIVITY = 0.000122  # ±4g
 SAMPLING_RATE = 26666.666
 
-# UDP packet layout: Seq (uint32), 1024 samples (int16), Count/Scale (uint16), Timestamp (uint64), Axis (uint8)
-PACKET_FORMAT = "<I1024hHQB"
-PACKET_SIZE = struct.calcsize(PACKET_FORMAT)  # 2063 bytes
+# UDP packet layout: Seq (uint32), 200 tri-axial samples (600 int16), Scale (uint16), Timestamp (uint64), Axis (uint8)
+PACKET_FORMAT = "<I600hHQB"
+PACKET_SIZE = struct.calcsize(PACKET_FORMAT)  # 1215 bytes
 
 
 def detect_local_ip(target_ip: str) -> str:
