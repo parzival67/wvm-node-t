@@ -40,6 +40,7 @@ acq_calibration_result_t acquisition_perform_calibration(void);
 uint32_t acquisition_get_overrun_count(void);
 uint64_t acquisition_get_last_activity_us(void);
 uint16_t acquisition_get_active_port(void);
+void acquisition_get_calibration_offsets(float *x_mg, float *y_mg, float *z_mg, bool *active);
 
 #endif // ACQUISITION_H
 

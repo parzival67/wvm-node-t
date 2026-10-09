@@ -137,6 +137,10 @@ void command_router_dispatch(const char *payload, size_t len) {
       }
     }
   }
+  // ---- GET_CAL / GET_CALIBRATION ----
+  else if (strcmp(start, "GET_CAL") == 0 || strcmp(start, "GET_CALIBRATION") == 0) {
+    ESP_LOGI(TAG, "Calibration offsets requested");
+  }
   // ---- OTA ----
   else if (strncmp(start, "OTA ", 4) == 0) {
     if (device_manager_get_state() != DEVICE_STATE_IDLE) {

@@ -72,9 +72,14 @@ void mqtt_manager_publish_status(const char *state, int rssi) {
     port = g_device_config.udp_port;
   }
 
-  char json_payload[200];
+  float cal_x = 0.0f, cal_y = 0.0f, cal_z = 0.0f;
+  bool cal_active = false;
+  acquisition_get_calibration_offsets(&cal_x, &cal_y, &cal_z, &cal_active);
+
+  char json_payload[256];
   snprintf(json_payload, sizeof(json_payload),
-           "{\"state\":\"%s\",\"rssi\":%d,\"ip\":\"%s\",\"port\":%d}", state, rssi, ip_str, port);
+           "{\"state\":\"%s\",\"rssi\":%d,\"ip\":\"%s\",\"port\":%d,\"cal_x\":%.2f,\"cal_y\":%.2f,\"cal_z\":%.2f,\"cal_active\":%s}",
+           state, rssi, ip_str, port, cal_x, cal_y, cal_z, cal_active ? "true" : "false");
   esp_mqtt_client_publish(mqtt_client, topic_status, json_payload, 0, 1, 0);
   ESP_LOGD(TAG, "Published status: %s", json_payload);
 }

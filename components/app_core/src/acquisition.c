@@ -621,3 +621,11 @@ static int fs_to_int(iis3dwb_fs_xl_t fs) {
 uint16_t acquisition_get_active_port(void) {
   return ntohs(g_udp_dest.sin_port);
 }
+
+void acquisition_get_calibration_offsets(float *x_mg, float *y_mg, float *z_mg, bool *active) {
+  if (x_mg) *x_mg = g_cal_offset_x_mg;
+  if (y_mg) *y_mg = g_cal_offset_y_mg;
+  if (z_mg) *z_mg = g_cal_offset_z_mg;
+  if (active) *active = g_calibration_active;
+}
+

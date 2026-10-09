@@ -30,7 +30,7 @@ from tkinter import filedialog
 # ===============================================
 # CONFIG / DEFAULTS
 # ===============================================
-ESP_CONTROL_IP = "192.168.68.63"
+ESP_CONTROL_IP = "192.168.137.65"
 TCP_PORT       = 8888
 SELECTED_DEVICE_NAME = None
 
@@ -52,6 +52,12 @@ def on_mqtt_connect(client, userdata, flags, reason_code, properties=None):
         mqtt_connected = True
         client.subscribe("wvm/+/status", qos=0)
         print(f"[MQTT] Connected to broker and subscribed to wvm/+/status")
+        with discovered_lock:
+            dev_list = list(discovered_devices.keys())
+        if dev_list:
+            passkey = dpg.get_value("mqtt_passkey_input") if dpg.does_item_exist("mqtt_passkey_input") else MQTT_PASSKEY
+            for dev in dev_list:
+                client.publish(f"wvm/{dev}/command", f"{passkey} GET_CAL", qos=0)
     else:
         mqtt_connected = False
         print(f"[MQTT] Connection failed with code {rc}")
@@ -61,8 +67,65 @@ def on_mqtt_disconnect(client, userdata, flags, reason_code, properties=None):
     mqtt_connected = False
     print("[MQTT] Disconnected from broker")
 
+def update_cal_offsets_display(cx, cy, cz, active=True):
+    try:
+        if dpg.does_item_exist("cal_off_x_mg"):
+            dpg.set_value("cal_off_x_mg", f"{cx:+.2f} mg")
+            dpg.set_value("cal_off_x_g", f"{cx/1000.0:+.5f} g")
+        if dpg.does_item_exist("cal_off_y_mg"):
+            dpg.set_value("cal_off_y_mg", f"{cy:+.2f} mg")
+            dpg.set_value("cal_off_y_g", f"{cy/1000.0:+.5f} g")
+        if dpg.does_item_exist("cal_off_z_mg"):
+            dpg.set_value("cal_off_z_mg", f"{cz:+.2f} mg")
+            dpg.set_value("cal_off_z_g", f"{cz/1000.0:+.5f} g")
+        if dpg.does_item_exist("cal_status_txt"):
+            now_str = time.strftime("%H:%M:%S")
+            dpg.set_value("cal_status_txt", f"Synced ({now_str})")
+            dpg.configure_item("cal_status_txt", color=(100, 255, 100))
+    except Exception as e:
+        print(f"[CAL DISPLAY ERR] {e}")
+
+def request_calibration_values():
+    """Request sensor to publish calibration offsets over MQTT and display cached values immediately."""
+    global SELECTED_DEVICE_NAME, ESP_CONTROL_IP
+    target_dev = SELECTED_DEVICE_NAME
+    if not target_dev:
+        with discovered_lock:
+            if discovered_devices:
+                target_dev = list(discovered_devices.keys())[0]
+                SELECTED_DEVICE_NAME = target_dev
+    if not target_dev and ESP_CONTROL_IP:
+        target_dev = find_device_name_by_ip(ESP_CONTROL_IP)
+        if target_dev:
+            SELECTED_DEVICE_NAME = target_dev
+
+    # If cached values exist for this device, populate the table immediately
+    if target_dev:
+        with discovered_lock:
+            dev_info = discovered_devices.get(target_dev, {})
+            cx = dev_info.get("cal_x")
+            cy = dev_info.get("cal_y")
+            cz = dev_info.get("cal_z")
+            if cx is not None and cy is not None and cz is not None:
+                update_cal_offsets_display(cx, cy, cz, dev_info.get("cal_active", True))
+
+    if not target_dev:
+        # No discovered device to target yet
+        return
+
+    if dpg.does_item_exist("cal_status_txt"):
+        cur_status = dpg.get_value("cal_status_txt")
+        if not cur_status or "Synced" not in cur_status:
+            dpg.set_value("cal_status_txt", "Fetching...")
+            dpg.configure_item("cal_status_txt", color=(255, 200, 100))
+
+    resp = send_command("GET_CAL")
+    if not resp:
+        send_command("STATUS")
+
 def on_mqtt_message(client, userdata, msg):
     try:
+        global SELECTED_DEVICE_NAME, ESP_CONTROL_IP
         parts = msg.topic.split("/")
         if len(parts) < 3:
             return
@@ -70,16 +133,50 @@ def on_mqtt_message(client, userdata, msg):
         payload = json.loads(msg.payload.decode("utf-8"))
         ip_address = payload.get("ip")
         rssi = payload.get("rssi", "--")
-        if ip_address:
-            with discovered_lock:
-                discovered_devices[device_name] = {
-                    "ip": ip_address,
-                    "last_seen": time.time(),
-                    "rssi": rssi
-                }
-            if device_name == SELECTED_DEVICE_NAME:
-                if dpg.does_item_exist("conn_rssi_txt"):
-                    dpg.set_value("conn_rssi_txt", str(rssi))
+        cal_x = payload.get("cal_x")
+        cal_y = payload.get("cal_y")
+        cal_z = payload.get("cal_z")
+        cal_active = payload.get("cal_active", False)
+
+        with discovered_lock:
+            if device_name not in discovered_devices:
+                discovered_devices[device_name] = {}
+            dev_entry = discovered_devices[device_name]
+            dev_entry["last_seen"] = time.time()
+            if ip_address:
+                dev_entry["ip"] = ip_address
+            dev_entry["rssi"] = rssi
+            if cal_x is not None:
+                dev_entry["cal_x"] = float(cal_x)
+            if cal_y is not None:
+                dev_entry["cal_y"] = float(cal_y)
+            if cal_z is not None:
+                dev_entry["cal_z"] = float(cal_z)
+            dev_entry["cal_active"] = bool(cal_active)
+
+        # Auto-select single device if none selected yet
+        if SELECTED_DEVICE_NAME is None:
+            SELECTED_DEVICE_NAME = device_name
+            if ip_address:
+                ESP_CONTROL_IP = ip_address
+            if dpg.does_item_exist("device_dropdown"):
+                dpg.set_value("device_dropdown", device_name)
+            if ip_address and dpg.does_item_exist("ip_input"):
+                dpg.set_value("ip_input", ip_address)
+
+        if device_name == SELECTED_DEVICE_NAME:
+            if ip_address:
+                ESP_CONTROL_IP = ip_address
+            if dpg.does_item_exist("conn_rssi_txt"):
+                dpg.set_value("conn_rssi_txt", str(rssi))
+            if cal_x is not None and cal_y is not None and cal_z is not None:
+                update_cal_offsets_display(float(cal_x), float(cal_y), float(cal_z), bool(cal_active))
+            else:
+                cx = dev_entry.get("cal_x")
+                cy = dev_entry.get("cal_y")
+                cz = dev_entry.get("cal_z")
+                if cx is not None and cy is not None and cz is not None:
+                    update_cal_offsets_display(cx, cy, cz, dev_entry.get("cal_active", True))
     except Exception as e:
         print(f"[MQTT MESSAGE ERR] {e}")
 
@@ -136,6 +233,11 @@ def device_selected(sender, value):
         update_status(f"Selected device: {value} ({ip})")
         # Automatically test connection in background
         threading.Thread(target=test_connection, daemon=True).start()
+        # If calibration offsets exist in cache, update display; else request them
+        if "cal_x" in device_info and "cal_y" in device_info and "cal_z" in device_info:
+            update_cal_offsets_display(device_info["cal_x"], device_info["cal_y"], device_info["cal_z"], device_info.get("cal_active", True))
+        else:
+            threading.Thread(target=request_calibration_values, daemon=True).start()
 
 def find_free_udp_port(start_port=12345, max_attempts=20):
     for port in range(start_port, start_port + max_attempts):
@@ -335,35 +437,56 @@ def resource_path(relative_path):
             return path_sibling
         return os.path.join(os.path.abspath("."), relative_path)
 
-def detect_local_ip(target_ip):
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+def get_all_local_ips():
+    ips = set()
     try:
-        s.connect((target_ip, 1))
-        ip = s.getsockname()[0]
-        if ip and ip != "127.0.0.1":
-            return ip
+        hostname = socket.gethostname()
+        for ip in socket.gethostbyname_ex(hostname)[2]:
+            if not ip.startswith("127."):
+                ips.add(ip)
     except Exception:
         pass
-    finally:
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ips.add(s.getsockname()[0])
         s.close()
-        
-    try:
-        target_parts = target_ip.split('.')
-        if len(target_parts) == 4:
-            prefix = f"{target_parts[0]}.{target_parts[1]}.{target_parts[2]}."
-            local_ips = get_all_local_ips()
-            for ip in local_ips:
-                if ip.startswith(prefix):
-                    return ip
     except Exception:
         pass
-        
-    try:
-        local_ips = get_all_local_ips()
-        if local_ips:
-            return local_ips[0]
-    except Exception:
-        pass
+    return list(ips)
+
+def detect_local_ip(target_ip):
+    if target_ip:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect((target_ip, 1))
+            ip = s.getsockname()[0]
+            if ip and ip != "127.0.0.1":
+                return ip
+        except Exception:
+            pass
+        finally:
+            s.close()
+            
+        try:
+            target_parts = target_ip.split('.')
+            if len(target_parts) == 4:
+                prefix = f"{target_parts[0]}.{target_parts[1]}.{target_parts[2]}."
+                local_ips = get_all_local_ips()
+                for ip in local_ips:
+                    if ip.startswith(prefix):
+                        return ip
+        except Exception:
+            pass
+
+    # Check for mobile hotspot subnet 192.168.137.x
+    local_ips = get_all_local_ips()
+    for ip in local_ips:
+        if ip.startswith("192.168.137."):
+            return ip
+            
+    if local_ips:
+        return local_ips[0]
         
     return "127.0.0.1"
 
@@ -376,9 +499,30 @@ def find_device_name_by_ip(ip):
 
 def send_command(cmd):
     global SELECTED_DEVICE_NAME
+    if not SELECTED_DEVICE_NAME and dpg.does_item_exist("device_dropdown"):
+        val = dpg.get_value("device_dropdown")
+        if val:
+            SELECTED_DEVICE_NAME = val
     if not SELECTED_DEVICE_NAME:
         SELECTED_DEVICE_NAME = find_device_name_by_ip(ESP_CONTROL_IP)
+    if not SELECTED_DEVICE_NAME:
+        with discovered_lock:
+            if discovered_devices:
+                SELECTED_DEVICE_NAME = list(discovered_devices.keys())[0]
         
+    # If still not found, wait briefly (up to 0.5s) for discovery packet
+    if not SELECTED_DEVICE_NAME:
+        for _ in range(5):
+            time.sleep(0.1)
+            with discovered_lock:
+                if discovered_devices:
+                    SELECTED_DEVICE_NAME = list(discovered_devices.keys())[0]
+                    break
+            if not SELECTED_DEVICE_NAME and ESP_CONTROL_IP:
+                SELECTED_DEVICE_NAME = find_device_name_by_ip(ESP_CONTROL_IP)
+                if SELECTED_DEVICE_NAME:
+                    break
+
     if not SELECTED_DEVICE_NAME:
         print(f"[MQTT CMD ERR] No device selected/found for IP {ESP_CONTROL_IP} to send command: {cmd}")
         return ""
@@ -551,9 +695,24 @@ def fs_changed(sender, value):
         update_status(f"✗ Failed to set FS: No ESP32 Response", (255, 100, 100))
 
 def start_streaming():
-    global running
+    global running, ESP_CONTROL_IP
     clear_data_buffers()
-    local_ip = detect_local_ip(ESP_CONTROL_IP)
+    
+    target_ip = ESP_CONTROL_IP
+    if SELECTED_DEVICE_NAME:
+        with discovered_lock:
+            info = discovered_devices.get(SELECTED_DEVICE_NAME)
+            if info and "ip" in info:
+                target_ip = info["ip"]
+                ESP_CONTROL_IP = target_ip
+    elif dpg.does_item_exist("ip_input"):
+        val = dpg.get_value("ip_input")
+        if val:
+            target_ip = val
+            ESP_CONTROL_IP = target_ip
+
+    local_ip = detect_local_ip(target_ip)
+    print(f"[STREAM] Starting UDP stream -> target: {target_ip}, local PC IP: {local_ip}:{UDP_PORT}")
     resp = send_command(f"START {local_ip}:{UDP_PORT}")
     running = True
     active_axes = [ax for ax in ["X", "Y", "Z"] if (dpg.does_item_exist(f"cfg_axis_{ax.lower()}") and dpg.get_value(f"cfg_axis_{ax.lower()}"))]
@@ -1479,12 +1638,65 @@ def trigger_calibration():
     if running:
         update_status("✗ Stop stream before running calibration", (255, 100, 100))
         return
-    update_status("Calibrating sensor...", (255, 180, 100))
-    resp = send_command("CALIBRATE")
-    if resp:
-        update_status("✓ Calibration triggered successfully", (100, 255, 100))
-    else:
-        update_status("✗ Failed to send CALIBRATE command", (255, 100, 100))
+    if not SELECTED_DEVICE_NAME:
+        update_status("✗ Select a device first", (255, 100, 100))
+        return
+
+    update_status("Calibrating sensor... Keep node stationary", (255, 180, 100))
+    if dpg.does_item_exist("cal_status_txt"):
+        dpg.set_value("cal_status_txt", "Calibrating...")
+        dpg.configure_item("cal_status_txt", color=(255, 200, 100))
+    if dpg.does_item_exist("btn_calibrate"):
+        dpg.configure_item("btn_calibrate", enabled=False)
+
+    def _calibrate_worker():
+        try:
+            with discovered_lock:
+                if SELECTED_DEVICE_NAME in discovered_devices:
+                    discovered_devices[SELECTED_DEVICE_NAME].pop("cal_x", None)
+                    discovered_devices[SELECTED_DEVICE_NAME].pop("cal_y", None)
+                    discovered_devices[SELECTED_DEVICE_NAME].pop("cal_z", None)
+
+            resp = send_command("CALIBRATE")
+            if not resp:
+                update_status("✗ Failed to send CALIBRATE command", (255, 100, 100))
+                if dpg.does_item_exist("cal_status_txt"):
+                    dpg.set_value("cal_status_txt", "Failed to send")
+                    dpg.configure_item("cal_status_txt", color=(255, 100, 100))
+                return
+
+            # Allow node to perform self-test and calibration routine (~1.0s)
+            time.sleep(1.0)
+
+            got_values = False
+            for _ in range(8):
+                send_command("GET_CAL")
+                time.sleep(0.4)
+                with discovered_lock:
+                    dev_info = discovered_devices.get(SELECTED_DEVICE_NAME, {})
+                    if "cal_x" in dev_info and "cal_y" in dev_info and "cal_z" in dev_info:
+                        cx = dev_info["cal_x"]
+                        cy = dev_info["cal_y"]
+                        cz = dev_info["cal_z"]
+                        act = dev_info.get("cal_active", True)
+                        update_cal_offsets_display(cx, cy, cz, act)
+                        got_values = True
+                        break
+
+            if got_values:
+                update_status("✓ Calibration completed & offsets updated", (100, 255, 100))
+            else:
+                update_status("✓ Calibration triggered (readout pending)", (255, 200, 100))
+                if dpg.does_item_exist("cal_status_txt"):
+                    dpg.set_value("cal_status_txt", "Readout pending")
+        except Exception as e:
+            print(f"[CAL ERROR] {e}")
+            update_status(f"✗ Calibration error: {e}", (255, 100, 100))
+        finally:
+            if dpg.does_item_exist("btn_calibrate"):
+                dpg.configure_item("btn_calibrate", enabled=True)
+
+    threading.Thread(target=_calibrate_worker, daemon=True).start()
 
 def trigger_self_test():
     if running:
@@ -1560,11 +1772,10 @@ def apply_fft_config():
         if fft_settings["amplitude_mode"] == "RMS":
             unit_label = "Mag (g rms)"
             y_axis_label = "Magnitude (g rms)"
-            time_axis_label = "Acceleration (g rms)"
         else:
             unit_label = "Mag (g pk)"
             y_axis_label = "Magnitude (g pk)"
-            time_axis_label = "Acceleration (g pk)"
+        time_axis_label = "Acceleration (g pk)"
         try:
             dpg.configure_item("peaks_col_mag", label=unit_label)
         except Exception:
@@ -1741,10 +1952,14 @@ def toggle_time_series(sender, value):
     """Show or hide the time series plot, expanding the FFT to fill the space."""
     try:
         dpg.configure_item("time_child", show=value)
-        # When time series is hidden, FFT takes full height; when shown, restore split
         dpg.configure_item("fft_child", height=-1 if not value else -300)
     except Exception:
         pass
+
+def toggle_diagnostics_callback(sender, app_data):
+    dpg.configure_item("group_diagnostics", show=app_data)
+    if app_data:
+        request_calibration_values()
 
 with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
     with dpg.group(horizontal=True):
@@ -1794,12 +2009,42 @@ with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
                         dpg.add_button(label="START STREAM", tag="btn_start", width=168, height=24, callback=start_streaming)
                         dpg.add_button(label="STOP STREAM", tag="btn_stop", width=168, height=24, callback=stop_streaming)
                     
-                    dpg.add_checkbox(label="Advanced Settings", default_value=False, callback=lambda s, a: dpg.configure_item("group_diagnostics", show=a), tag="cfg_show_diagnostics")
+                    dpg.add_checkbox(label="Advanced Settings", default_value=False, callback=toggle_diagnostics_callback, tag="cfg_show_diagnostics")
                     
                     # Diagnostics / Calibration
-                    with dpg.group(horizontal=True, tag="group_diagnostics", show=False):
-                        dpg.add_button(label="CALIBRATE SENSOR", tag="btn_calibrate", width=168, height=24, callback=trigger_calibration)
-                        dpg.add_button(label="RUN SELF TEST", tag="btn_self_test", width=168, height=24, callback=trigger_self_test)
+                    with dpg.group(tag="group_diagnostics", show=False):
+                        with dpg.group(horizontal=True):
+                            dpg.add_button(label="CALIBRATE SENSOR", tag="btn_calibrate", width=168, height=24, callback=trigger_calibration)
+                            dpg.add_button(label="RUN SELF TEST", tag="btn_self_test", width=168, height=24, callback=trigger_self_test)
+                        
+                        dpg.add_spacer(height=6)
+                        dpg.add_text("SENSOR CALIBRATION OFFSETS", color=(100, 200, 255))
+                        dpg.bind_item_font(dpg.last_item(), font_bold)
+
+                        with dpg.table(header_row=True, borders_innerH=True, borders_outerH=True, borders_innerV=True, borders_outerV=True, tag="cal_offsets_table", width=344):
+                            dpg.add_table_column(label="Axis", width_fixed=True, init_width_or_weight=65)
+                            dpg.add_table_column(label="Offset (mg)", width_fixed=True, init_width_or_weight=135)
+                            dpg.add_table_column(label="Offset (g)", width_fixed=True, init_width_or_weight=130)
+
+                            with dpg.table_row():
+                                dpg.add_text("X-Axis", color=(255, 100, 100))
+                                dpg.add_text("-- mg", tag="cal_off_x_mg", color=(220, 220, 220))
+                                dpg.add_text("-- g", tag="cal_off_x_g", color=(180, 180, 180))
+
+                            with dpg.table_row():
+                                dpg.add_text("Y-Axis", color=(100, 255, 100))
+                                dpg.add_text("-- mg", tag="cal_off_y_mg", color=(220, 220, 220))
+                                dpg.add_text("-- g", tag="cal_off_y_g", color=(180, 180, 180))
+
+                            with dpg.table_row():
+                                dpg.add_text("Z-Axis", color=(100, 180, 255))
+                                dpg.add_text("-- mg", tag="cal_off_z_mg", color=(220, 220, 220))
+                                dpg.add_text("-- g", tag="cal_off_z_g", color=(180, 180, 180))
+
+                        with dpg.group(horizontal=True):
+                            dpg.add_button(label="FETCH VALUES", tag="btn_fetch_cal", width=120, height=22, callback=request_calibration_values)
+                            dpg.add_text("Status: --", tag="cal_status_txt", color=(150, 150, 150))
+                        dpg.add_spacer(height=4)
                     
                     dpg.add_spacer(height=4)
                     
@@ -2060,7 +2305,7 @@ with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
                 with dpg.plot(label="", height=-1, width=-1, tag="time_plot"):
                     dpg.add_plot_legend()
                     dpg.add_plot_axis(dpg.mvXAxis, label="Time (s)", tag="time_x")
-                    with dpg.plot_axis(dpg.mvYAxis, label="Acceleration (g rms)", tag="time_y"):
+                    with dpg.plot_axis(dpg.mvYAxis, label="Acceleration (g pk)", tag="time_y"):
                         dpg.add_line_series([], [], tag="line_signal", label="Signal")
                         # Pre-created crosshair lines inside the plot
                         dpg.add_line_series([], [], tag="time_vline", parent="time_y")
@@ -2099,24 +2344,6 @@ threading.Thread(target=analysis_thread, daemon=True).start()
 
 conn_monitor_running = True
 threading.Thread(target=connection_monitor_thread, daemon=True).start()
-
-def get_all_local_ips():
-    ips = set()
-    try:
-        hostname = socket.gethostname()
-        for ip in socket.gethostbyname_ex(hostname)[2]:
-            if not ip.startswith("127."):
-                ips.add(ip)
-    except Exception:
-        pass
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("8.8.8.8", 80))
-        ips.add(s.getsockname()[0])
-        s.close()
-    except Exception:
-        pass
-    return list(ips)
 
 def discovery_broadcast_thread():
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -2193,8 +2420,14 @@ with dpg.theme(tag="peak_z_theme"):
         dpg.add_theme_style(dpg.mvPlotStyleVar_MarkerWeight, 2, category=dpg.mvThemeCat_Plots)
         dpg.add_theme_style(dpg.mvPlotStyleVar_Marker, dpg.mvPlotMarker_Cross, category=dpg.mvThemeCat_Plots)
 
+with dpg.theme(tag="signal_white_theme"):
+    with dpg.theme_component(dpg.mvLineSeries):
+        dpg.add_theme_color(dpg.mvPlotCol_Line, (255, 255, 255, 255), category=dpg.mvThemeCat_Plots)
+        dpg.add_theme_style(dpg.mvPlotStyleVar_LineWeight, 1.5, category=dpg.mvThemeCat_Plots)
+
 # Bind crosshair themes
 try:
+    dpg.bind_item_theme("line_signal", "signal_white_theme")
     dpg.bind_item_theme("fft_vline", "crosshair_theme")
     dpg.bind_item_theme("fft_hline", "crosshair_theme")
     dpg.bind_item_theme("time_vline", "crosshair_theme")
@@ -2264,6 +2497,7 @@ last_peaks_table_update = 0
 last_metrics_displayed = {}
 last_bands_displayed = []
 last_fft_invalid_status = False
+last_cal_auto_fetch = 0
 
 test_mode = "--test" in sys.argv
 test_start_time = None
@@ -2332,9 +2566,17 @@ while dpg.is_dearpygui_running():
         if current_devices != last_known_devices:
             last_known_devices = current_devices
             dpg.configure_item("device_dropdown", items=current_devices)
-            if len(current_devices) == 1 and SELECTED_DEVICE_NAME is None:
+            if current_devices and (SELECTED_DEVICE_NAME is None or SELECTED_DEVICE_NAME not in current_devices):
+                SELECTED_DEVICE_NAME = current_devices[0]
                 dpg.set_value("device_dropdown", current_devices[0])
                 device_selected("device_dropdown", current_devices[0])
+
+    if now - last_cal_auto_fetch > 2.0:
+        last_cal_auto_fetch = now
+        if not running and dpg.does_item_exist("cal_off_x_mg"):
+            val = dpg.get_value("cal_off_x_mg")
+            if val in ("-- mg", "--", ""):
+                request_calibration_values()
 
     active_axes = [ax for ax in ["Z", "X", "Y"] if (dpg.does_item_exist(f"cfg_axis_{ax.lower()}") and dpg.get_value(f"cfg_axis_{ax.lower()}"))]
     selected_axis = active_axes[0] if active_axes else "Z"
@@ -2369,14 +2611,12 @@ while dpg.is_dearpygui_running():
                 if d_raw:
                     d_arr = np.array(d_raw)
                     std_val = np.std(d_arr)
-                    amp_mode = fft_settings.get("amplitude_mode", "RMS")
-                    scale_factor = 0.500 if amp_mode == "RMS" else 0.707
                     if std_val > 0.05:
                         dc_val = np.mean(d_arr)
                         d_ac = d_arr - dc_val
-                        d_list = (d_ac * scale_factor).tolist()
+                        d_list = (d_ac * 0.707).tolist()
                     else:
-                        d_list = (d_arr * scale_factor).tolist()
+                        d_list = (d_arr * 0.707).tolist()
                 else:
                     d_list = []
             else:
@@ -2633,8 +2873,7 @@ while dpg.is_dearpygui_running():
                 dpg.set_value("time_hline", [[xmin, xmax], [sy, sy]])
                 dpg.set_value("time_intersection", [[sx], [sy]])
 
-                amp_m = fft_settings.get("amplitude_mode", "RMS")
-                unit_txt = "g rms" if amp_m == "RMS" else "g pk"
+                unit_txt = "g pk"
                 value_text = f"t: {sx:.3f} s\na: {sy:.4f} {unit_txt} ({selected_axis})"
 
                 if dpg.does_item_exist(time_annotation_tag):
