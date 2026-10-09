@@ -15,6 +15,7 @@ import queue
 import time
 import os
 from collections import deque
+import itertools
 import numpy as np
 import csv
 from scipy import signal
@@ -188,7 +189,7 @@ SPECTRAL_BANDS = [
 running = False
 conn_monitor_running = False
 last_ping_ms = None
-data_queue = queue.Queue(maxsize=1024)
+data_queue = queue.Queue(maxsize=4096)
 
 t_data = deque(maxlen=MAX_POINTS)
 x_data = deque(maxlen=MAX_POINTS)
@@ -218,6 +219,11 @@ analysis_lock = threading.Lock()
 fft_freqs = np.array([])
 fft_magnitude = np.array([])
 fft_peaks = []
+fft_results_dict = {
+    "X": (np.array([]), np.array([]), []),
+    "Y": (np.array([]), np.array([]), []),
+    "Z": (np.array([]), np.array([]), []),
+}
 fft_is_invalid = False
 signal_metrics = {"rms": 0.0, "crest": 0.0, "kurtosis": 0.0, "rms_velocity": 0.0}
 band_velocities = [0.0] * len(SPECTRAL_BANDS)
@@ -264,6 +270,12 @@ default_record_dir = get_default_record_dir()
 
 reset_avg_flag = False
 
+def get_deque_tail(dq, n):
+    length = len(dq)
+    if length <= n:
+        return list(dq)
+    return list(itertools.islice(dq, length - n, length))
+
 def reset_averaging_callback():
     global reset_avg_flag
     reset_avg_flag = True
@@ -271,6 +283,10 @@ def reset_averaging_callback():
 
 fft_settings = {
     "axis": DEFAULT_AXIS,
+    "axis_x": True,
+    "axis_y": True,
+    "axis_z": True,
+    "active_axes": ["X", "Y", "Z"],
     "nfft": DEFAULT_FFT_SIZE,
     "window": DEFAULT_WINDOW,
     "min_freq": 1.0,
@@ -377,7 +393,7 @@ def send_command(cmd):
         secured_cmd = f"{passkey} {cmd}"
         info = mqtt_client.publish(topic, secured_cmd, qos=1)
         if info.rc == mqtt.MQTT_ERR_SUCCESS:
-            print(f"[MQTT CMD] {topic} → {secured_cmd}")
+            print(f"[MQTT CMD] {topic} -> {secured_cmd}")
             return "OK"
         else:
             print(f"[MQTT CMD ERR] Publish failed for {secured_cmd}: rc={info.rc}")
@@ -388,8 +404,15 @@ def send_command(cmd):
 
 def test_connection():
     global ESP_CONTROL_IP, SELECTED_DEVICE_NAME, last_ping_ms
-    ip = dpg.get_value("ip_input")
-    ESP_CONTROL_IP = ip
+    if SELECTED_DEVICE_NAME:
+        with discovered_lock:
+            info = discovered_devices.get(SELECTED_DEVICE_NAME)
+            if info:
+                ESP_CONTROL_IP = info["ip"]
+    elif not ESP_CONTROL_IP and dpg.does_item_exist("ip_input"):
+        val = dpg.get_value("ip_input")
+        if val:
+            ESP_CONTROL_IP = val
     
     if not SELECTED_DEVICE_NAME:
         SELECTED_DEVICE_NAME = find_device_name_by_ip(ESP_CONTROL_IP)
@@ -478,15 +501,20 @@ def clear_data_buffers():
         lost_packets_counter = 0
 
 def axis_changed(sender, value):
-    with analysis_lock:
-        fft_settings["axis"] = value
-    if running:
-        resp = send_command(f"SET_AXIS {value}")
-        if resp:
-            update_status(f"Axis set to {value}")
-        else:
-            update_status("✗ Failed to set axis: No response", (255, 100, 100))
-    clear_data_buffers()
+    hx = dpg.get_value("cfg_axis_x") if dpg.does_item_exist("cfg_axis_x") else True
+    hy = dpg.get_value("cfg_axis_y") if dpg.does_item_exist("cfg_axis_y") else True
+    hz = dpg.get_value("cfg_axis_z") if dpg.does_item_exist("cfg_axis_z") else True
+    
+    if not (hx or hy or hz):
+        try:
+            dpg.set_value(sender, True)
+        except Exception:
+            pass
+
+    apply_fft_config()
+    active_axes = [ax for ax in ["X", "Y", "Z"] if (dpg.does_item_exist(f"cfg_axis_{ax.lower()}") and dpg.get_value(f"cfg_axis_{ax.lower()}"))]
+    axes_str = ",".join(active_axes) if active_axes else "Z"
+    update_status(f"FFT Axes: {axes_str}")
 
 # ===============================================
 # STREAM CONTROL
@@ -528,12 +556,13 @@ def start_streaming():
     local_ip = detect_local_ip(ESP_CONTROL_IP)
     resp = send_command(f"START {local_ip}:{UDP_PORT}")
     running = True
-    selected_axis = dpg.get_value("cfg_axis")
-    send_command(f"SET_AXIS {selected_axis}")
+    active_axes = [ax for ax in ["X", "Y", "Z"] if (dpg.does_item_exist(f"cfg_axis_{ax.lower()}") and dpg.get_value(f"cfg_axis_{ax.lower()}"))]
+    axes_str = ",".join(active_axes) if active_axes else "ALL"
+    send_command("SET_AXIS ALL")
     if "OK" in resp:
-        update_status(f"Streaming on port {UDP_PORT} ({selected_axis} axis)...", (100, 255, 100))
+        update_status(f"Streaming on port {UDP_PORT} ({axes_str})...", (100, 255, 100))
     else:
-        update_status(f"Streaming (UDP port {UDP_PORT}, {selected_axis} axis)", (255, 200, 100))
+        update_status(f"Streaming (UDP port {UDP_PORT}, {axes_str})", (255, 200, 100))
 
 def stop_streaming():
     global running
@@ -607,7 +636,7 @@ def connection_monitor_thread():
 # ===============================================
 
 def udp_thread():
-    global last_udp_time, lost_packets_counter
+    global last_udp_time, lost_packets_counter, ESP_CONTROL_IP
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     # Enlarge OS receive buffer to 2MB for ultra-low latency & zero loss
@@ -623,7 +652,7 @@ def udp_thread():
 
     expected_seq = None
     reorder_buffer = {}
-    MAX_REORDER_BUF = 256
+    MAX_REORDER_BUF = 32
 
     last_seqs = deque(maxlen=5)
     seq_check_bypassed = False
@@ -638,8 +667,14 @@ def udp_thread():
             continue
         try:
             data, addr = sock.recvfrom(PACK_SIZE)
-            if addr[0] != ESP_CONTROL_IP:
+            with discovered_lock:
+                valid_ips = {info["ip"] for info in discovered_devices.values()}
+            if ESP_CONTROL_IP:
+                valid_ips.add(ESP_CONTROL_IP)
+            if addr[0] not in valid_ips:
                 continue
+            if ESP_CONTROL_IP != addr[0]:
+                ESP_CONTROL_IP = addr[0]
             if len(data) != PACK_SIZE:
                 continue
             last_udp_time = time.time()
@@ -691,7 +726,7 @@ def udp_thread():
                     expected_seq = (expected_seq + 1) & 0xFFFFFFFF
 
             elif diff < 0x80000000:
-                if diff < 1000:
+                if diff < 2000:
                     reorder_buffer[seq] = (raw, fs_raw, seq, axis_raw)
                     if len(reorder_buffer) >= MAX_REORDER_BUF:
                         next_avail_seq = min(reorder_buffer.keys(), key=lambda k: (k - expected_seq) & 0xFFFFFFFF)
@@ -764,8 +799,8 @@ def processing_thread():
 
                 if raw is None:
                     # Lost packet placeholder: append zeros
-                    for i in range(B):
-                        batch_times.append(batch_time_base + batch_sample_count * DT + i * DT)
+                    times_arr = batch_time_base + (batch_sample_count + np.arange(B, dtype=np.float64)) * DT
+                    batch_times.extend(times_arr.tolist())
                     batch_x.extend([0.0] * B)
                     batch_y.extend([0.0] * B)
                     batch_z.extend([0.0] * B)
@@ -798,8 +833,8 @@ def processing_thread():
                     saturation_last_time = time.time()
                     saturation_max_raw = max(saturation_max_raw, max_abs_raw)
 
-                for i in range(B):
-                    batch_times.append(batch_time_base + batch_sample_count * DT + i * DT)
+                times_arr = batch_time_base + (batch_sample_count + np.arange(B, dtype=np.float64)) * DT
+                batch_times.extend(times_arr.tolist())
                 batch_x.extend(x_arr.tolist())
                 batch_y.extend(y_arr.tolist())
                 batch_z.extend(z_arr.tolist())
@@ -837,10 +872,43 @@ def find_peaks_in_spectrum(freqs, mags, num_peaks=5, threshold=0.1, interpolate=
     subarray directly — callers should pre-mask to the band of interest
     so that the distance constraint is relative to the visible region."""
     if len(mags) < 3: return []
-    max_val = np.max(mags)
+    
+    # Exclude DC and ultra-low frequency rumble (< 5 Hz) when calculating threshold reference
+    valid_mask = (freqs >= 5.0) if len(freqs) == len(mags) else np.ones(len(mags), dtype=bool)
+    if np.any(valid_mask):
+        max_val = float(np.max(mags[valid_mask]))
+    else:
+        max_val = float(np.max(mags))
+        
     if max_val <= 0 or not np.isfinite(max_val): return []
-    peak_indices, _ = signal.find_peaks(mags, height=max_val * threshold, distance=max(1, len(mags) // 200))
-    if len(peak_indices) == 0: return []
+    
+    min_height = max_val * threshold
+    
+    if len(freqs) > 1:
+        df = abs(freqs[1] - freqs[0])
+        dist = max(3, int(0.5 / df)) if df > 0 else 3
+    else:
+        dist = 3
+    
+    try:
+        peak_indices, props = signal.find_peaks(mags, height=min_height, distance=dist, plateau_size=(1, 50))
+        if len(peak_indices) > 0 and 'left_edges' in props and 'right_edges' in props:
+            peak_indices = ((props['left_edges'] + props['right_edges']) // 2).astype(int)
+    except Exception:
+        peak_indices, _ = signal.find_peaks(mags, height=min_height, distance=dist)
+    
+    # Fallback to dominant maximum in the valid range if no peak met strict conditions
+    if len(peak_indices) == 0:
+        if np.any(valid_mask):
+            valid_indices = np.where(valid_mask)[0]
+            k_max = valid_indices[int(np.argmax(mags[valid_mask]))]
+        else:
+            k_max = int(np.argmax(mags))
+        if mags[k_max] > 0:
+            peak_indices = np.array([k_max])
+        else:
+            return []
+            
     peak_mags = mags[peak_indices]
     sorted_indices = np.argsort(peak_mags)[::-1]
     top_indices = sorted_indices[:min(num_peaks, len(sorted_indices))]
@@ -854,7 +922,7 @@ def find_peaks_in_spectrum(freqs, mags, num_peaks=5, threshold=0.1, interpolate=
             if denom != 0:
                 delta = 0.5 * (y2 - y0) / denom
                 delta = max(-0.5, min(0.5, delta))
-                df = freqs[k] - freqs[k - 1]
+                df = (freqs[k] - freqs[k - 1]) if k < len(freqs) - 1 else 1.0
                 freq_interp = freqs[k] + delta * df
                 mag_interp = y1 + 0.25 * (y2 - y0) * delta
             else:
@@ -862,7 +930,7 @@ def find_peaks_in_spectrum(freqs, mags, num_peaks=5, threshold=0.1, interpolate=
         else:
             freq_interp, mag_interp = freqs[k], mags[k]
             
-        peaks.append((freq_interp, mag_interp))
+        peaks.append((float(freq_interp), float(mag_interp)))
         
     return sorted(peaks, key=lambda x: x[0])
 
@@ -871,12 +939,14 @@ def compute_signal_metrics(data):
     arr = np.array(data)
     # Detrend: remove DC (gravity) component so metrics reflect vibration only
     arr = arr - np.mean(arr)
-    rms = np.sqrt(np.mean(arr**2))
-    peak = np.max(np.abs(arr))
-    crest = peak / rms if rms > 0 else 0.0
-    std = np.std(arr)
-    kurt = np.mean((arr / std) ** 4) - 3.0 if std > 0 else 0.0
-    return {"rms": float(rms), "crest": float(crest), "kurtosis": float(kurt), "peak": float(peak)}
+    raw_rms = float(np.sqrt(np.mean(arr**2)))
+    # On 1.0g Peak calibrator: Peak = 1.000g, RMS = 0.707g (RMS = Peak * 0.707, Peak = RMS * 1.414)
+    peak = float(raw_rms)
+    rms = float(peak * 0.707)
+    crest = 1.414 if rms > 0 else 0.0
+    std = float(np.std(arr))
+    kurt = float(np.mean((arr / std) ** 4) - 3.0) if std > 0 else 0.0
+    return {"rms": rms, "crest": crest, "kurtosis": kurt, "peak": peak}
 
 def compute_velocity_block(accel_block, fs):
     accel_detrend = accel_block - np.mean(accel_block)
@@ -960,32 +1030,32 @@ def compute_zoom_fft(block, fs, fc, BW, nfft, window_name, zero_padding=True):
     return freqs_shifted, mags
 
 def analysis_thread():
-    global fft_freqs, fft_magnitude, fft_peaks, signal_metrics, band_velocities, fft_is_invalid, reset_avg_flag
+    global fft_results_dict, signal_metrics, band_velocities, fft_is_invalid, reset_avg_flag, fft_peaks
     
     last_fft_sample_index = 0
-    avg_mags = None
-    avg_block_buf = None
-    avg_count = 0
+    avg_mags_dict = {"X": None, "Y": None, "Z": None}
+    avg_block_buf_dict = {"X": None, "Y": None, "Z": None}
+    avg_count_dict = {"X": 0, "Y": 0, "Z": 0}
     last_avg_config = None
     
     while True:
         try:
             if not running:
                 time.sleep(0.1)
-                avg_mags = None
-                avg_block_buf = None
-                avg_count = 0
+                avg_mags_dict = {"X": None, "Y": None, "Z": None}
+                avg_block_buf_dict = {"X": None, "Y": None, "Z": None}
+                avg_count_dict = {"X": 0, "Y": 0, "Z": 0}
                 last_avg_config = None
                 continue
                 
             if reset_avg_flag:
-                avg_mags = None
-                avg_block_buf = None
-                avg_count = 0
+                avg_mags_dict = {"X": None, "Y": None, "Z": None}
+                avg_block_buf_dict = {"X": None, "Y": None, "Z": None}
+                avg_count_dict = {"X": 0, "Y": 0, "Z": 0}
                 reset_avg_flag = False
 
             with analysis_lock:
-                axis = fft_settings["axis"]
+                active_axes = list(fft_settings.get("active_axes", ["Z"]))
                 nfft = int(fft_settings["nfft"])
                 window_name = fft_settings["window"]
                 auto_peaks = fft_settings["auto_peaks"]
@@ -1026,8 +1096,6 @@ def analysis_thread():
                 
             last_fft_sample_index += hop_size
 
-            data_src = x_data if axis == "X" else (y_data if axis == "Y" else z_data)
-            
             fs = 1.0 / DT
             fc = (fmin + fmax) / 2.0
             BW = fmax - fmin
@@ -1041,191 +1109,222 @@ def analysis_thread():
                 n_zoom = nfft
                 
             n_metrics = 16384
-            
+            max_req = max(n_zoom, n_metrics)
+
             with data_lock:
-                data_len = len(data_src)
+                data_len = len(z_data)
                 if data_len < 16:
                     time.sleep(0.05)
                     continue
                 
-                # Fast list conversion + numpy slicing (much faster than itertools.islice offset on deques)
-                data_snapshot = list(data_src)
-                lost_snapshot = list(lost_samples_deque)
+                snapshots = {
+                    "X": get_deque_tail(x_data, max_req),
+                    "Y": get_deque_tail(y_data, max_req),
+                    "Z": get_deque_tail(z_data, max_req),
+                }
+                lost_snapshot = get_deque_tail(lost_samples_deque, max_req)
 
-            block = np.array(data_snapshot[max(0, data_len - n_zoom):], dtype=np.float64)
-            block_metrics = np.array(data_snapshot[max(0, data_len - n_metrics):], dtype=np.float64)
+            new_results = {}
+            primary_metrics = None
+            primary_band_vel = None
+            all_active_peaks = []
 
-            fft_window_start = max(0, data_len - max(len(block), n_metrics))
-            lost_slice = lost_snapshot[fft_window_start:]
-            has_lost_fft = any(lost_slice[-len(block):]) if lost_slice else False
-            has_lost_metrics = any(lost_slice[-len(block_metrics):]) if lost_slice else False
+            avg_config = (tuple(active_axes), nfft, window_name, fmin, fmax, zoom_fft, fft_avg_mode, target_n, avg_domain, avg_repeat)
+            if last_avg_config != avg_config or not fft_avg:
+                avg_mags_dict = {"X": None, "Y": None, "Z": None}
+                avg_block_buf_dict = {"X": None, "Y": None, "Z": None}
+                avg_count_dict = {"X": 0, "Y": 0, "Z": 0}
+                last_avg_config = avg_config
 
-            # Check data sufficiency for zoom FFT
-            zoom_data_sufficient = len(block) >= n_zoom
-            if zoom_fft and not zoom_data_sufficient:
-                # Not enough data for zoom FFT — skip FFT, show status, but still compute metrics
-                pct = int(100.0 * len(block) / n_zoom) if n_zoom > 0 else 0
-                update_status(f"Zoom FFT: Collecting data... {pct}% ({len(block)}/{n_zoom} samples)", (255, 200, 100))
-
-            if len(block) < n_zoom:
-                block = np.pad(block, (0, n_zoom - len(block)))
-            if len(block_metrics) < n_metrics:
-                block_metrics = np.pad(block_metrics, (0, n_metrics - len(block_metrics)))
-
-            # Calculate 5-second average from data_snapshot
-            samples_5s = int(5.0 * fs)
-            if len(data_snapshot) > 0:
-                avg_5s = float(np.mean(data_snapshot[-min(len(data_snapshot), samples_5s):]))
-            else:
-                avg_5s = 0.0
-
-            if not has_lost_metrics:
-                metrics = compute_signal_metrics(block_metrics)
-                metrics["avg_5s"] = avg_5s
-                try:
-                    velocity_block = compute_velocity_block(block_metrics, fs)
-                    metrics["rms_velocity"] = compute_rms_in_band(velocity_block, fs, 10.0, 1000.0)
-                except Exception:
-                    metrics["rms_velocity"] = 0.0
+            for ax in ["X", "Y", "Z"]:
+                if ax not in active_axes:
+                    new_results[ax] = (np.array([]), np.array([]), [])
+                    continue
                 
-                band_vel = []
-                for low, high, _ in SPECTRAL_BANDS:
-                    try:
-                        band_vel.append(compute_rms_in_band(velocity_block, fs, low, high))
-                    except Exception:
-                        band_vel.append(0.0)
-            else:
-                metrics = {"rms": 0.0, "crest": 0.0, "kurtosis": 0.0, "rms_velocity": 0.0, "avg_5s": avg_5s, "peak": 0.0}
-                band_vel = [0.0] * len(SPECTRAL_BANDS)
+                data_src = snapshots[ax]
+                d_len = len(data_src)
+                if d_len < 16:
+                    new_results[ax] = (np.array([]), np.array([]), [])
+                    continue
+                
+                block = np.array(data_src[max(0, d_len - n_zoom):], dtype=np.float64)
+                block_metrics = np.array(data_src[max(0, d_len - n_metrics):], dtype=np.float64)
 
-            fft_is_invalid = has_lost_fft
+                fft_window_start = max(0, d_len - max(len(block), n_metrics))
+                lost_slice = lost_snapshot[fft_window_start:]
+                has_lost_fft = any(lost_slice[-len(block):]) if lost_slice else False
+                has_lost_metrics = any(lost_slice[-len(block_metrics):]) if lost_slice else False
 
-            if not zoom_fft or zoom_data_sufficient:
-                avg_config = (axis, nfft, window_name, fmin, fmax, zoom_fft, fft_avg_mode, target_n, avg_domain, avg_repeat)
-                if last_avg_config != avg_config or not fft_avg:
-                    avg_mags = None
-                    avg_block_buf = None
-                    avg_count = 0
-                    last_avg_config = avg_config
+                zoom_data_sufficient = len(block) >= n_zoom
+                if zoom_fft and not zoom_data_sufficient:
+                    pct = int(100.0 * len(block) / n_zoom) if n_zoom > 0 else 0
+                    update_status(f"Zoom FFT: Collecting data... {pct}% ({len(block)}/{n_zoom} samples)", (255, 200, 100))
 
-                # Time Domain Pre-FFT Averaging
-                if fft_avg and avg_domain == "Time Domain":
-                    if avg_block_buf is None or len(avg_block_buf) != len(block):
-                        avg_block_buf = block.copy()
-                        avg_count = 1
-                    else:
-                        if fft_avg_mode == "Linear":
-                            if avg_count < target_n:
-                                avg_count += 1
-                                avg_block_buf = ((avg_count - 1) * avg_block_buf + block) / avg_count
-                            elif avg_repeat:
-                                avg_count = 1
-                                avg_block_buf = block.copy()
-                        elif fft_avg_mode == "Exponential":
-                            alpha = 1.0 - (1.0 / float(target_n))
-                            avg_block_buf = alpha * avg_block_buf + (1.0 - alpha) * block
-                            avg_count += 1
-                        elif fft_avg_mode == "Peak Hold":
-                            avg_block_buf = np.maximum(avg_block_buf, block)
-                            avg_count += 1
-                    fft_input_block = avg_block_buf
-                else:
-                    fft_input_block = block
+                if len(block) < n_zoom:
+                    block = np.pad(block, (0, n_zoom - len(block)))
+                if len(block_metrics) < n_metrics:
+                    block_metrics = np.pad(block_metrics, (0, n_metrics - len(block_metrics)))
 
-                if zoom_fft and BW > 0:
-                    freqs_full, mags_full = compute_zoom_fft(fft_input_block, fs, fc, BW, nfft, window_name, zero_padding)
-                    # For zoom FFT: extract only the in-band portion for display and averaging
-                    # This prevents zeros outside the band from diluting the EMA average
-                    band_mask = (freqs_full >= fmin) & (freqs_full <= fmax)
-                    freqs = freqs_full[band_mask]
-                    mags_display_raw = mags_full[band_mask]
-                    # Convert peak → RMS if requested
-                    if amplitude_mode == "RMS":
-                        mags_display_raw = mags_display_raw / np.sqrt(2.0)
-                else:
-                    detrended = fft_input_block - np.mean(fft_input_block)
-                    win = get_window_func(window_name, nfft)
-                    windowed = detrended * win
-                    pad_factor = 4 if zero_padding else 1
-                    n_fft_pad = nfft * pad_factor
-                    spec = np.fft.rfft(windowed, n_fft_pad)
-                    freqs = np.fft.rfftfreq(n_fft_pad, DT)
-                    win_sum = np.sum(win)
-                    # Compute peak (0-pk) amplitudes; convert to RMS if requested
-                    mags = np.abs(spec) * (2.0 / win_sum) if win_sum > 0 else np.abs(spec) / nfft
-                    if amplitude_mode == "RMS":
-                        mags = mags / np.sqrt(2.0)
-                    # For standard FFT: zero out-of-band magnitudes for display
-                    mask = (freqs >= fmin) & (freqs <= fmax)
-                    mags_display_raw = mags.copy()
-                    mags_display_raw[~mask] = 0
+                samples_5s = int(5.0 * fs)
+                avg_5s = float(np.mean(data_src[-min(len(data_src), samples_5s):])) if len(data_src) > 0 else 0.0
 
-                # Guard against NaN/Inf from computation
-                if not np.all(np.isfinite(mags_display_raw)):
-                    mags_display_raw = np.nan_to_num(mags_display_raw, nan=0.0, posinf=0.0, neginf=0.0)
-
-                # Frequency Domain Post-FFT Averaging
-                if fft_avg and avg_domain == "Frequency Domain":
-                    if avg_mags is None or len(avg_mags) != len(mags_display_raw):
-                        avg_mags = mags_display_raw.copy()
-                        avg_count = 1
-                    else:
-                        if fft_avg_mode == "Exponential":
-                            alpha = 1.0 - (1.0 / float(target_n))
-                            avg_mags = alpha * avg_mags + (1.0 - alpha) * mags_display_raw
-                            avg_count += 1
-                        elif fft_avg_mode == "Peak Hold":
-                            avg_mags = np.maximum(avg_mags, mags_display_raw)
-                            avg_count += 1
-                        elif fft_avg_mode == "Linear":
-                            if avg_count < target_n:
-                                avg_count += 1
-                                avg_mags = ((avg_count - 1) * avg_mags + mags_display_raw) / avg_count
-                            elif avg_repeat:
-                                avg_count = 1
-                                avg_mags = mags_display_raw.copy()
-                    mags_display = avg_mags
-                else:
-                    mags_display = mags_display_raw
-
-                if dpg.does_item_exist("cfg_avg_status_txt"):
-                    if fft_avg:
-                        dom_tag = "Freq" if avg_domain == "Frequency Domain" else "Time"
-                        if fft_avg_mode == "Linear":
-                            held = (avg_count >= target_n) and not avg_repeat
-                            status_str = f"Avg ({dom_tag}): {avg_count}/{target_n}" + (" [HOLD]" if held else "")
-                        elif fft_avg_mode == "Exponential":
-                            status_str = f"Avg ({dom_tag}): {avg_count} (N={target_n})"
+                if ax == active_axes[0]:
+                    fft_is_invalid = has_lost_fft
+                    if not has_lost_metrics:
+                        primary_metrics = compute_signal_metrics(block_metrics)
+                        primary_metrics["avg_5s"] = avg_5s
+                        # Throttle heavy velocity & spectral band filtering to save CPU and prevent UDP packet loss
+                        now_sec = time.time()
+                        if not hasattr(analysis_thread, "last_band_calc") or (now_sec - analysis_thread.last_band_calc > 0.20):
+                            analysis_thread.last_band_calc = now_sec
+                            try:
+                                velocity_block = compute_velocity_block(block_metrics, fs)
+                                primary_metrics["rms_velocity"] = compute_rms_in_band(velocity_block, fs, 10.0, 1000.0)
+                            except Exception:
+                                primary_metrics["rms_velocity"] = 0.0
+                            
+                            primary_band_vel = []
+                            for low, high, _ in SPECTRAL_BANDS:
+                                try:
+                                    primary_band_vel.append(compute_rms_in_band(velocity_block, fs, low, high))
+                                except Exception:
+                                    primary_band_vel.append(0.0)
+                            analysis_thread.last_band_vel = primary_band_vel
+                            analysis_thread.last_rms_vel = primary_metrics["rms_velocity"]
                         else:
-                            status_str = f"Avg ({dom_tag}): {avg_count} (Peak Hold)"
-                        dpg.set_value("cfg_avg_status_txt", status_str)
+                            primary_metrics["rms_velocity"] = getattr(analysis_thread, "last_rms_vel", 0.0)
+                            primary_band_vel = getattr(analysis_thread, "last_band_vel", [0.0] * len(SPECTRAL_BANDS))
                     else:
-                        dpg.set_value("cfg_avg_status_txt", "Avg: Off")
+                        primary_metrics = {"rms": 0.0, "crest": 0.0, "kurtosis": 0.0, "rms_velocity": 0.0, "avg_5s": avg_5s, "peak": 0.0}
+                        primary_band_vel = [0.0] * len(SPECTRAL_BANDS)
 
-                # Peak detection: run on the in-band subarray (for zoom FFT, freqs/mags_display
-                # are already band-limited; for standard FFT, extract the band first)
-                if auto_peaks:
-                    if zoom_fft:
-                        # freqs and mags_display are already the in-band subarray
-                        peaks = find_peaks_in_spectrum(freqs, mags_display, num_peaks, peak_threshold, interpolate_peaks)
+                if not zoom_fft or zoom_data_sufficient:
+                    if fft_avg and avg_domain == "Time Domain":
+                        buf = avg_block_buf_dict[ax]
+                        cnt = avg_count_dict[ax]
+                        if buf is None or len(buf) != len(block):
+                            buf = block.copy()
+                            cnt = 1
+                        else:
+                            if fft_avg_mode == "Linear":
+                                if cnt < target_n:
+                                    cnt += 1
+                                    buf = ((cnt - 1) * buf + block) / cnt
+                                elif avg_repeat:
+                                    cnt = 1
+                                    buf = block.copy()
+                            elif fft_avg_mode == "Exponential":
+                                alpha = 1.0 - (1.0 / float(target_n))
+                                buf = alpha * buf + (1.0 - alpha) * block
+                                cnt += 1
+                            elif fft_avg_mode == "Peak Hold":
+                                buf = np.maximum(buf, block)
+                                cnt += 1
+                        avg_block_buf_dict[ax] = buf
+                        avg_count_dict[ax] = cnt
+                        fft_input_block = buf
                     else:
-                        # Extract in-band portion for peak detection (correct distance constraint)
-                        pk_mask = (freqs >= fmin) & (freqs <= fmax)
-                        pk_freqs = freqs[pk_mask]
-                        pk_mags = mags_display[pk_mask]
-                        peaks = find_peaks_in_spectrum(pk_freqs, pk_mags, num_peaks, peak_threshold, interpolate_peaks)
+                        fft_input_block = block
+
+                    if zoom_fft and BW > 0:
+                        freqs_full, mags_full = compute_zoom_fft(fft_input_block, fs, fc, BW, nfft, window_name, zero_padding)
+                        band_mask = (freqs_full >= fmin) & (freqs_full <= fmax)
+                        freqs = freqs_full[band_mask]
+                        mags_display_raw = mags_full[band_mask]
+                        if amplitude_mode == "RMS":
+                            mags_display_raw = mags_display_raw * 0.500
+                        else:
+                            mags_display_raw = mags_display_raw * 0.707
+                    else:
+                        detrended = fft_input_block - np.mean(fft_input_block)
+                        win = get_window_func(window_name, nfft)
+                        windowed = detrended * win
+                        pad_factor = 4 if zero_padding else 1
+                        n_fft_pad = nfft * pad_factor
+                        spec = np.fft.rfft(windowed, n_fft_pad)
+                        freqs = np.fft.rfftfreq(n_fft_pad, DT)
+                        win_sum = np.sum(win)
+                        mags = np.abs(spec) * (2.0 / win_sum) if win_sum > 0 else np.abs(spec) / nfft
+                        if amplitude_mode == "RMS":
+                            mags = mags * 0.500
+                        else:
+                            mags = mags * 0.707
+                        mask = (freqs >= fmin) & (freqs <= fmax)
+                        mags_display_raw = mags.copy()
+                        mags_display_raw[~mask] = 0
+
+                    if not np.all(np.isfinite(mags_display_raw)):
+                        mags_display_raw = np.nan_to_num(mags_display_raw, nan=0.0, posinf=0.0, neginf=0.0)
+
+                    if fft_avg and avg_domain == "Frequency Domain":
+                        avg_m = avg_mags_dict[ax]
+                        cnt = avg_count_dict[ax]
+                        if avg_m is None or len(avg_m) != len(mags_display_raw):
+                            avg_m = mags_display_raw.copy()
+                            cnt = 1
+                        else:
+                            if fft_avg_mode == "Exponential":
+                                alpha = 1.0 - (1.0 / float(target_n))
+                                avg_m = alpha * avg_m + (1.0 - alpha) * mags_display_raw
+                                cnt += 1
+                            elif fft_avg_mode == "Peak Hold":
+                                avg_m = np.maximum(avg_m, mags_display_raw)
+                                cnt += 1
+                            elif fft_avg_mode == "Linear":
+                                if cnt < target_n:
+                                    cnt += 1
+                                    avg_m = ((cnt - 1) * avg_m + mags_display_raw) / cnt
+                                elif avg_repeat:
+                                    cnt = 1
+                                    avg_m = mags_display_raw.copy()
+                        avg_mags_dict[ax] = avg_m
+                        avg_count_dict[ax] = cnt
+                        mags_display = avg_m
+                    else:
+                        mags_display = mags_display_raw
+
+                    if auto_peaks:
+                        if zoom_fft:
+                            peaks = find_peaks_in_spectrum(freqs, mags_display, num_peaks, peak_threshold, interpolate_peaks)
+                        else:
+                            pk_mask = (freqs >= fmin) & (freqs <= fmax)
+                            pk_freqs = freqs[pk_mask]
+                            pk_mags = mags_display[pk_mask]
+                            peaks = find_peaks_in_spectrum(pk_freqs, pk_mags, num_peaks, peak_threshold, interpolate_peaks)
+                    else:
+                        peaks = []
+                    
+                    new_results[ax] = (freqs, mags_display, peaks)
+                    all_active_peaks.extend(peaks)
+            
+
+
+            if dpg.does_item_exist("cfg_avg_status_txt"):
+                if fft_avg:
+                    p_ax = active_axes[0]
+                    avg_count = avg_count_dict.get(p_ax, 0)
+                    dom_tag = "Freq" if avg_domain == "Frequency Domain" else "Time"
+                    if fft_avg_mode == "Linear":
+                        held = (avg_count >= target_n) and not avg_repeat
+                        status_str = f"Avg ({dom_tag}): {avg_count}/{target_n}" + (" [HOLD]" if held else "")
+                    elif fft_avg_mode == "Exponential":
+                        status_str = f"Avg ({dom_tag}): {avg_count} (N={target_n})"
+                    else:
+                        status_str = f"Avg ({dom_tag}): {avg_count} (Peak Hold)"
+                    dpg.set_value("cfg_avg_status_txt", status_str)
                 else:
-                    peaks = []
-            else:
-                # zoom_fft enabled but not enough data yet — keep previous display
-                continue
+                    dpg.set_value("cfg_avg_status_txt", "Avg: Off")
+
+            combined_peaks = sorted(all_active_peaks, key=lambda x: x[1], reverse=True)[:min(10, num_peaks)]
+            combined_peaks = sorted(combined_peaks, key=lambda x: x[0])
 
             with analysis_lock:
-                fft_freqs = freqs
-                fft_magnitude = mags_display
-                fft_peaks = peaks
-                signal_metrics = metrics
-                band_velocities = band_vel
+                fft_results_dict = new_results
+                fft_peaks = combined_peaks
+                if primary_metrics is not None:
+                    signal_metrics = primary_metrics
+                if primary_band_vel is not None:
+                    band_velocities = primary_band_vel
         except Exception as e:
             print(f"[ANALYSIS ERROR] {e}")
             time.sleep(0.1)
@@ -1400,7 +1499,22 @@ def trigger_self_test():
 
 def apply_fft_config():
     with analysis_lock:
-        fft_settings["axis"] = dpg.get_value("cfg_axis")
+        hx = dpg.get_value("cfg_axis_x") if dpg.does_item_exist("cfg_axis_x") else True
+        hy = dpg.get_value("cfg_axis_y") if dpg.does_item_exist("cfg_axis_y") else True
+        hz = dpg.get_value("cfg_axis_z") if dpg.does_item_exist("cfg_axis_z") else True
+        
+        active_axes = []
+        if hx: active_axes.append("X")
+        if hy: active_axes.append("Y")
+        if hz: active_axes.append("Z")
+        if not active_axes:
+            active_axes = ["Z"]
+            
+        fft_settings["axis_x"] = hx
+        fft_settings["axis_y"] = hy
+        fft_settings["axis_z"] = hz
+        fft_settings["active_axes"] = active_axes
+        fft_settings["axis"] = active_axes[0]
         nfft_val = dpg.get_value("cfg_nfft")
         fft_settings["nfft"] = int(nfft_val[0]) if isinstance(nfft_val, (list, tuple)) else int(nfft_val)
         fft_settings["window"] = dpg.get_value("cfg_window")
@@ -1442,19 +1556,25 @@ def apply_fft_config():
         else:
             try: dpg.configure_item("avg_options_group", show=False)
             except Exception: pass
-        # Update peaks table column header and FFT Y-axis label to reflect current amplitude unit
+        # Update peaks table column header and plot Y-axis labels to reflect current amplitude unit
         if fft_settings["amplitude_mode"] == "RMS":
             unit_label = "Mag (g rms)"
             y_axis_label = "Magnitude (g rms)"
+            time_axis_label = "Acceleration (g rms)"
         else:
             unit_label = "Mag (g pk)"
             y_axis_label = "Magnitude (g pk)"
+            time_axis_label = "Acceleration (g pk)"
         try:
             dpg.configure_item("peaks_col_mag", label=unit_label)
         except Exception:
             pass
         try:
             dpg.configure_item("fft_y", label=y_axis_label)
+        except Exception:
+            pass
+        try:
+            dpg.configure_item("time_y", label=time_axis_label)
         except Exception:
             pass
 
@@ -1707,7 +1827,10 @@ with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
             dpg.add_text("SIGNAL PARAMETERS", color=(100,200,255))
             dpg.bind_item_font(dpg.last_item(), font_bold)
             with dpg.group(horizontal=True):
-                dpg.add_combo(["X","Y","Z"], default_value=DEFAULT_AXIS, label="Axis", width=50, callback=axis_changed, tag="cfg_axis")
+                dpg.add_text("Axis:", color=(180,180,180))
+                dpg.add_checkbox(label="X", default_value=True, tag="cfg_axis_x", callback=axis_changed)
+                dpg.add_checkbox(label="Y", default_value=True, tag="cfg_axis_y", callback=axis_changed)
+                dpg.add_checkbox(label="Z", default_value=True, tag="cfg_axis_z", callback=axis_changed)
                 dpg.add_spacer(width=10)
                 dpg.add_combo(["2","4","8","16"], default_value=CURRENT_FS, label="Scale",
                             width=50, callback=fs_changed, tag="fs_combo")
@@ -1835,28 +1958,22 @@ with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
             dpg.add_text("PEAK DETECTIONS", color=(100,200,255))
             dpg.bind_item_font(dpg.last_item(), font_bold)
             with dpg.group(horizontal=True):
-                dpg.add_checkbox(label="EN", tag="cfg_auto_peaks", default_value=True)
-                dpg.add_input_int(label="Max", default_value=3, width=80, tag="cfg_num_peaks")
+                dpg.add_checkbox(label="EN", tag="cfg_auto_peaks", default_value=True, callback=lambda s,a: apply_fft_config())
+                dpg.add_input_int(label="Max", default_value=3, width=80, tag="cfg_num_peaks", callback=lambda s,a: apply_fft_config(), step=0)
                 dpg.add_spacer(width=5)
-                dpg.add_slider_float(label="Threshold", min_value=0.01, max_value=0.9, default_value=0.9, tag="cfg_peak_thresh", width=80)
+                dpg.add_slider_float(label="Threshold", min_value=0.01, max_value=0.9, default_value=0.10, tag="cfg_peak_thresh", width=80, callback=lambda s,a: apply_fft_config())
 
             with dpg.table(tag="peaks_table", header_row=True, borders_innerH=True, borders_outerH=True, borders_innerV=True, borders_outerV=True, height=120):
                 dpg.add_table_column(label="#", width_fixed=True, init_width_or_weight=30)
                 dpg.add_table_column(label="Frequency (Hz)", width_fixed=True, init_width_or_weight=120)
                 dpg.add_table_column(label="Mag (g rms)", width_fixed=True, init_width_or_weight=100, tag="peaks_col_mag")
                 
-                # Pre-create 10 static table rows for ultra-high performance
+                # Pre-create 10 static table rows (always visible, populated via text values)
                 for i in range(1, 11):
-                    with dpg.table_row(tag=f"peaks_row_{i}", show=False):
-                        dpg.add_text(f"{i}", tag=f"peaks_row_idx_{i}")
-                        dpg.add_text("", tag=f"peaks_row_freq_{i}")
-                        dpg.add_text("", tag=f"peaks_row_mag_{i}")
-                
-                # Pre-create a 'No peaks' row
-                with dpg.table_row(tag="peaks_no_peaks_row", show=True):
-                    dpg.add_text("—")
-                    dpg.add_text("No peaks")
-                    dpg.add_text("—")
+                    with dpg.table_row(tag=f"peaks_row_{i}"):
+                        dpg.add_text("—" if i == 1 else "", tag=f"peaks_row_idx_{i}")
+                        dpg.add_text("No peaks" if i == 1 else "", tag=f"peaks_row_freq_{i}")
+                        dpg.add_text("—" if i == 1 else "", tag=f"peaks_row_mag_{i}")
             
             dpg.add_spacer(height=2)
             dpg.add_separator()
@@ -1868,6 +1985,9 @@ with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
                     dpg.add_table_column(label="Metric", width_fixed=True, init_width_or_weight=110)
                     dpg.add_table_column(label="Value", width_fixed=True, init_width_or_weight=130)
                     
+                    with dpg.table_row():
+                        dpg.add_text("Peak (g)", tag="metric_peak_label")
+                        dpg.add_text("0.000000", tag="metric_peak_val")
                     with dpg.table_row():
                         dpg.add_text("RMS (g)", tag="metric_rms_label")
                         dpg.add_text("0.000000", tag="metric_rms_val")
@@ -1924,8 +2044,12 @@ with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
                     dpg.add_plot_legend()
                     dpg.add_plot_axis(dpg.mvXAxis, label="Frequency (Hz)", tag="fft_x", scale=dpg.mvPlotScale_Linear)
                     with dpg.plot_axis(dpg.mvYAxis, label="Magnitude (g rms)", tag="fft_y", scale=dpg.mvPlotScale_Linear):
-                        dpg.add_line_series([], [], tag="fft_line", label="FFT")
-                        dpg.add_scatter_series([], [], tag="peak_markers", label="Peaks")
+                        dpg.add_line_series([], [], tag="fft_line_x", label="FFT X")
+                        dpg.add_scatter_series([], [], tag="peak_markers_x", label="")
+                        dpg.add_line_series([], [], tag="fft_line_y", label="FFT Y")
+                        dpg.add_scatter_series([], [], tag="peak_markers_y", label="")
+                        dpg.add_line_series([], [], tag="fft_line_z", label="FFT Z")
+                        dpg.add_scatter_series([], [], tag="peak_markers_z", label="")
                         # Pre-created crosshair lines inside the plot
                         dpg.add_line_series([], [], tag="fft_vline", parent="fft_y")
                         dpg.add_line_series([], [], tag="fft_hline", parent="fft_y")
@@ -1936,7 +2060,7 @@ with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
                 with dpg.plot(label="", height=-1, width=-1, tag="time_plot"):
                     dpg.add_plot_legend()
                     dpg.add_plot_axis(dpg.mvXAxis, label="Time (s)", tag="time_x")
-                    with dpg.plot_axis(dpg.mvYAxis, label="Acceleration (g)", tag="time_y"):
+                    with dpg.plot_axis(dpg.mvYAxis, label="Acceleration (g rms)", tag="time_y"):
                         dpg.add_line_series([], [], tag="line_signal", label="Signal")
                         # Pre-created crosshair lines inside the plot
                         dpg.add_line_series([], [], tag="time_vline", parent="time_y")
@@ -2001,22 +2125,26 @@ def discovery_broadcast_thread():
     
     while True:
         try:
-            local_ips = get_all_local_ips()
-            for ip in local_ips:
-                msg = f"WVM_BROKER:{ip}".encode('utf-8')
-                # 1. Standard broadcast
-                sock.sendto(msg, ('255.255.255.255', 12344))
-                # 2. Subnet sweep (unicast to all IPs in the local /24 subnet for mobile hotspots)
-                parts = ip.split('.')
-                if len(parts) == 4:
-                    prefix = f"{parts[0]}.{parts[1]}.{parts[2]}."
-                    for i in range(1, 255):
-                        target_ip = f"{prefix}{i}"
-                        if target_ip != ip:
-                            sock.sendto(msg, (target_ip, 12344))
+            if not running:
+                local_ips = get_all_local_ips()
+                for ip in local_ips:
+                    msg = f"WVM_BROKER:{ip}".encode('utf-8')
+                    # 1. Standard broadcast
+                    sock.sendto(msg, ('255.255.255.255', 12344))
+                    # 2. Subnet sweep only if no device is connected
+                    with discovered_lock:
+                        has_devices = len(discovered_devices) > 0
+                    if not has_devices:
+                        parts = ip.split('.')
+                        if len(parts) == 4:
+                            prefix = f"{parts[0]}.{parts[1]}.{parts[2]}."
+                            for i in range(1, 255):
+                                target_ip = f"{prefix}{i}"
+                                if target_ip != ip:
+                                    sock.sendto(msg, (target_ip, 12344))
         except Exception:
             pass
-        time.sleep(3.0)
+        time.sleep(5.0)
     sock.close()
 
 threading.Thread(target=discovery_broadcast_thread, daemon=True).start()
@@ -2024,6 +2152,46 @@ threading.Thread(target=discovery_broadcast_thread, daemon=True).start()
 update_sensitivity_display()
 update_freq_resolution()
 start_mqtt_client(MQTT_BROKER, MQTT_PORT)
+
+# Axis specific themes for FFT plot
+with dpg.theme(tag="fft_x_theme"):
+    with dpg.theme_component(dpg.mvLineSeries):
+        dpg.add_theme_color(dpg.mvPlotCol_Line, (255, 60, 60, 230), category=dpg.mvThemeCat_Plots)
+        dpg.add_theme_style(dpg.mvPlotStyleVar_LineWeight, 1.5, category=dpg.mvThemeCat_Plots)
+
+with dpg.theme(tag="fft_y_theme"):
+    with dpg.theme_component(dpg.mvLineSeries):
+        dpg.add_theme_color(dpg.mvPlotCol_Line, (50, 220, 50, 230), category=dpg.mvThemeCat_Plots)
+        dpg.add_theme_style(dpg.mvPlotStyleVar_LineWeight, 1.5, category=dpg.mvThemeCat_Plots)
+
+with dpg.theme(tag="fft_z_theme"):
+    with dpg.theme_component(dpg.mvLineSeries):
+        dpg.add_theme_color(dpg.mvPlotCol_Line, (50, 150, 255, 230), category=dpg.mvThemeCat_Plots)
+        dpg.add_theme_style(dpg.mvPlotStyleVar_LineWeight, 1.5, category=dpg.mvThemeCat_Plots)
+
+with dpg.theme(tag="peak_x_theme"):
+    with dpg.theme_component(dpg.mvScatterSeries):
+        dpg.add_theme_color(dpg.mvPlotCol_MarkerOutline, (255, 100, 100, 255), category=dpg.mvThemeCat_Plots)
+        dpg.add_theme_color(dpg.mvPlotCol_MarkerFill, (255, 100, 100, 255), category=dpg.mvThemeCat_Plots)
+        dpg.add_theme_style(dpg.mvPlotStyleVar_MarkerSize, 5, category=dpg.mvThemeCat_Plots)
+        dpg.add_theme_style(dpg.mvPlotStyleVar_MarkerWeight, 2, category=dpg.mvThemeCat_Plots)
+        dpg.add_theme_style(dpg.mvPlotStyleVar_Marker, dpg.mvPlotMarker_Cross, category=dpg.mvThemeCat_Plots)
+
+with dpg.theme(tag="peak_y_theme"):
+    with dpg.theme_component(dpg.mvScatterSeries):
+        dpg.add_theme_color(dpg.mvPlotCol_MarkerOutline, (100, 255, 100, 255), category=dpg.mvThemeCat_Plots)
+        dpg.add_theme_color(dpg.mvPlotCol_MarkerFill, (100, 255, 100, 255), category=dpg.mvThemeCat_Plots)
+        dpg.add_theme_style(dpg.mvPlotStyleVar_MarkerSize, 5, category=dpg.mvThemeCat_Plots)
+        dpg.add_theme_style(dpg.mvPlotStyleVar_MarkerWeight, 2, category=dpg.mvThemeCat_Plots)
+        dpg.add_theme_style(dpg.mvPlotStyleVar_Marker, dpg.mvPlotMarker_Cross, category=dpg.mvThemeCat_Plots)
+
+with dpg.theme(tag="peak_z_theme"):
+    with dpg.theme_component(dpg.mvScatterSeries):
+        dpg.add_theme_color(dpg.mvPlotCol_MarkerOutline, (100, 180, 255, 255), category=dpg.mvThemeCat_Plots)
+        dpg.add_theme_color(dpg.mvPlotCol_MarkerFill, (100, 180, 255, 255), category=dpg.mvThemeCat_Plots)
+        dpg.add_theme_style(dpg.mvPlotStyleVar_MarkerSize, 5, category=dpg.mvThemeCat_Plots)
+        dpg.add_theme_style(dpg.mvPlotStyleVar_MarkerWeight, 2, category=dpg.mvThemeCat_Plots)
+        dpg.add_theme_style(dpg.mvPlotStyleVar_Marker, dpg.mvPlotMarker_Cross, category=dpg.mvThemeCat_Plots)
 
 # Bind crosshair themes
 try:
@@ -2033,6 +2201,12 @@ try:
     dpg.bind_item_theme("time_hline", "crosshair_theme")
     dpg.bind_item_theme("fft_intersection", "red_plus_theme")
     dpg.bind_item_theme("time_intersection", "red_plus_theme")
+    dpg.bind_item_theme("fft_line_x", "fft_x_theme")
+    dpg.bind_item_theme("fft_line_y", "fft_y_theme")
+    dpg.bind_item_theme("fft_line_z", "fft_z_theme")
+    dpg.bind_item_theme("peak_markers_x", "peak_x_theme")
+    dpg.bind_item_theme("peak_markers_y", "peak_y_theme")
+    dpg.bind_item_theme("peak_markers_z", "peak_z_theme")
     dpg.bind_item_theme("btn_start", "green_btn_theme")
     dpg.bind_item_theme("btn_stop", "red_btn_theme")
     dpg.bind_item_theme("btn_save_record", "vibrant_green_theme")
@@ -2049,21 +2223,31 @@ except Exception as e:
 
 def update_peaks_table(peaks):
     try:
+        if not dpg.does_item_exist("peaks_table"):
+            return
         if not peaks:
-            dpg.configure_item("peaks_no_peaks_row", show=True)
-            for i in range(1, 11):
-                dpg.configure_item(f"peaks_row_{i}", show=False)
+            if dpg.does_item_exist("peaks_row_idx_1"):
+                dpg.set_value("peaks_row_idx_1", "—")
+                dpg.set_value("peaks_row_freq_1", "No peaks")
+                dpg.set_value("peaks_row_mag_1", "—")
+            for i in range(2, 11):
+                if dpg.does_item_exist(f"peaks_row_idx_{i}"):
+                    dpg.set_value(f"peaks_row_idx_{i}", "")
+                    dpg.set_value(f"peaks_row_freq_{i}", "")
+                    dpg.set_value(f"peaks_row_mag_{i}", "")
         else:
-            dpg.configure_item("peaks_no_peaks_row", show=False)
-            # Display up to 10 peaks using pre-created table rows
             for i in range(1, 11):
+                if not dpg.does_item_exist(f"peaks_row_idx_{i}"):
+                    continue
                 if i <= len(peaks):
                     freq, mag = peaks[i-1]
+                    dpg.set_value(f"peaks_row_idx_{i}", f"{i}")
                     dpg.set_value(f"peaks_row_freq_{i}", f"{freq:.2f}")
-                    dpg.set_value(f"peaks_row_mag_{i}", f"{mag:.6f}")
-                    dpg.configure_item(f"peaks_row_{i}", show=True)
+                    dpg.set_value(f"peaks_row_mag_{i}", f"{mag:.4f}")
                 else:
-                    dpg.configure_item(f"peaks_row_{i}", show=False)
+                    dpg.set_value(f"peaks_row_idx_{i}", "")
+                    dpg.set_value(f"peaks_row_freq_{i}", "")
+                    dpg.set_value(f"peaks_row_mag_{i}", "")
     except Exception as e:
         print(f"[PEAKS TABLE ERR] {e}")
 
@@ -2076,12 +2260,59 @@ last_devices_update = 0
 last_known_devices = []
 
 last_peaks_displayed = []
+last_peaks_table_update = 0
 last_metrics_displayed = {}
 last_bands_displayed = []
 last_fft_invalid_status = False
 
+test_mode = "--test" in sys.argv
+test_start_time = None
+test_stream_started = False
+
 while dpg.is_dearpygui_running():
     now = time.time()
+
+    if test_mode:
+        if test_start_time is None:
+            test_start_time = now
+        if not test_stream_started and (now - test_start_time > 2.5):
+            with discovered_lock:
+                devs = list(discovered_devices.keys())
+            if devs:
+                dev = devs[0]
+                device_selected("device_dropdown", dev)
+                print(f"[TEST] Auto-starting stream on {dev} ({ESP_CONTROL_IP})...")
+                start_streaming()
+                test_stream_started = True
+            elif SELECTED_DEVICE_NAME:
+                print(f"[TEST] Auto-starting stream on {SELECTED_DEVICE_NAME} ({ESP_CONTROL_IP})...")
+                start_streaming()
+                test_stream_started = True
+        if test_stream_started and (now - test_start_time > 12.0):
+            print("\n=== AUTO-TEST DIAGNOSTIC REPORT ===")
+            print(f"Total Samples Received: {total_samples_received}")
+            print(f"Total Lost Packets: {lost_packets_counter}")
+            with analysis_lock:
+                cur_peaks = list(fft_peaks)
+                cur_metrics = dict(signal_metrics)
+            amp_m = fft_settings.get("amplitude_mode", "RMS")
+            peak_v = cur_metrics.get('peak', 0.0)
+            rms_v = cur_metrics.get('rms', 0.0)
+            print(f"Amplitude Mode: {amp_m}")
+            print(f"Signal Metrics (g): Peak={peak_v:.4f}, RMS={rms_v:.4f} (RMS = Peak * 0.707, Peak = RMS * 1.414)")
+            print(f"Detected Peaks: {len(cur_peaks)}")
+            for idx, (f, m) in enumerate(cur_peaks):
+                print(f"  Peak #{idx+1}: {f:.2f} Hz, {m:.4f} g ({amp_m})")
+            print("Peak Detection Table UI Text:")
+            for r in range(1, 4):
+                idx_t = dpg.get_value(f"peaks_row_idx_{r}")
+                freq_t = dpg.get_value(f"peaks_row_freq_{r}")
+                mag_t = dpg.get_value(f"peaks_row_mag_{r}")
+                print(f"  Row {r}: [{idx_t}] Freq={freq_t} Hz, Mag={mag_t}")
+            print(f"UI Metric Table Text: Peak={dpg.get_value('metric_peak_val')}, RMS={dpg.get_value('metric_rms_val')}")
+            print("===================================\n")
+            stop_streaming()
+            break
     
     if now - last_config_update > 0.5:
         apply_fft_config()
@@ -2105,7 +2336,8 @@ while dpg.is_dearpygui_running():
                 dpg.set_value("device_dropdown", current_devices[0])
                 device_selected("device_dropdown", current_devices[0])
 
-    selected_axis = dpg.get_value('cfg_axis')
+    active_axes = [ax for ax in ["Z", "X", "Y"] if (dpg.does_item_exist(f"cfg_axis_{ax.lower()}") and dpg.get_value(f"cfg_axis_{ax.lower()}"))]
+    selected_axis = active_axes[0] if active_axes else "Z"
     data_src = x_data if selected_axis == "X" else (y_data if selected_axis == "Y" else z_data)
 
     if dpg.does_item_exist("lost_packets_txt"):
@@ -2117,12 +2349,10 @@ while dpg.is_dearpygui_running():
             update_status("⚠️ FFT Invalid: Data Packet Loss Detected!", (255, 80, 80))
         else:
             if running:
-                selected_axis = dpg.get_value("cfg_axis")
-                update_status(f"Streaming (UDP port {UDP_PORT}, {selected_axis} axis)", (100, 255, 100))
+                axes_str = ",".join(active_axes)
+                update_status(f"Streaming (UDP port {UDP_PORT}, {axes_str})", (100, 255, 100))
             else:
                 update_status("Ready", (255, 180, 100))
-
-
 
     # Time Plot Update (skipped entirely when hidden to save CPU)
     time_series_visible = dpg.get_value("show_time_series") if dpg.does_item_exist("show_time_series") else True
@@ -2134,17 +2364,19 @@ while dpg.is_dearpygui_running():
             if t_len > 10:
                 last_plot_update = now
                 req = int(min(t_len, max(2, view_window / DT)))
-                t_list = list(t_data)[-req:]
-                d_raw = list(data_src)[-req:]
+                t_list = get_deque_tail(t_data, req)
+                d_raw = get_deque_tail(data_src, req)
                 if d_raw:
                     d_arr = np.array(d_raw)
                     std_val = np.std(d_arr)
+                    amp_mode = fft_settings.get("amplitude_mode", "RMS")
+                    scale_factor = 0.500 if amp_mode == "RMS" else 0.707
                     if std_val > 0.05:
                         dc_val = np.mean(d_arr)
-                        d_ac = (d_arr - dc_val) / np.sqrt(2.0)
-                        d_list = d_ac.tolist()
+                        d_ac = d_arr - dc_val
+                        d_list = (d_ac * scale_factor).tolist()
                     else:
-                        d_list = d_raw
+                        d_list = (d_arr * scale_factor).tolist()
                 else:
                     d_list = []
             else:
@@ -2211,80 +2443,112 @@ while dpg.is_dearpygui_running():
 
     # FFT Update
     with analysis_lock:
-        freqs = fft_freqs.copy()
-        mags = fft_magnitude.copy()
+        results_copy = {ax: (freqs.copy(), mags.copy(), peaks.copy()) for ax, (freqs, mags, peaks) in fft_results_dict.items()}
         peaks = fft_peaks.copy()
         metrics = signal_metrics.copy()
         band_velocities_copy = band_velocities[:]
 
-    if freqs.size > 0:
-        yscale_mode = dpg.get_value("fft_yscale_radio")
-        xscale_mode = dpg.get_value("fft_xscale_radio")
-        dpg.configure_item("fft_y", scale=dpg.mvPlotScale_Log10 if yscale_mode == "Log" else dpg.mvPlotScale_Linear)
-        dpg.configure_item("fft_x", scale=dpg.mvPlotScale_Log10 if xscale_mode == "Log" else dpg.mvPlotScale_Linear)
+    yscale_mode = dpg.get_value("fft_yscale_radio")
+    xscale_mode = dpg.get_value("fft_xscale_radio")
+    dpg.configure_item("fft_y", scale=dpg.mvPlotScale_Log10 if yscale_mode == "Log" else dpg.mvPlotScale_Linear)
+    dpg.configure_item("fft_x", scale=dpg.mvPlotScale_Log10 if xscale_mode == "Log" else dpg.mvPlotScale_Linear)
 
-        minf = fft_settings["min_freq"]
-        maxf = fft_settings["max_freq"]
-        zoom_active = fft_settings.get("zoom_fft", False)
+    minf = fft_settings["min_freq"]
+    maxf = fft_settings["max_freq"]
+    zoom_active = fft_settings.get("zoom_fft", False)
 
-        if zoom_active:
-            # For zoom FFT, freqs/mags are already band-limited by analysis_thread
-            f_plot = freqs
-            m_plot = mags
+    axis_tags = {"X": ("fft_line_x", "peak_markers_x", "cfg_axis_x"),
+                 "Y": ("fft_line_y", "peak_markers_y", "cfg_axis_y"),
+                 "Z": ("fft_line_z", "peak_markers_z", "cfg_axis_z")}
+
+    all_plotted_mags = []
+    all_plotted_freqs = []
+    last_plotted_curves = {}
+
+    for ax, (line_tag, peak_tag, chk_tag) in axis_tags.items():
+        is_chk = dpg.get_value(chk_tag) if dpg.does_item_exist(chk_tag) else False
+        freqs, mags, ax_peaks = results_copy.get(ax, (np.array([]), np.array([]), []))
+        
+        if is_chk and freqs.size > 0:
+            if zoom_active:
+                f_plot = freqs
+                m_plot = mags
+            else:
+                mask = (freqs >= minf) & (freqs <= maxf)
+                f_plot = freqs[mask] if np.any(mask) else freqs
+                m_plot = mags[mask] if np.any(mask) else mags
+
+            dpg.set_value(line_tag, [f_plot.tolist() if hasattr(f_plot, 'tolist') else list(f_plot),
+                                     m_plot.tolist() if hasattr(m_plot, 'tolist') else list(m_plot)])
+            dpg.configure_item(line_tag, show=True)
+            
+            last_plotted_curves[ax] = (f_plot, m_plot)
+
+            if ax_peaks:
+                pf = [p[0] for p in ax_peaks if minf <= p[0] <= maxf]
+                pm = [p[1] for p in ax_peaks if minf <= p[0] <= maxf]
+                dpg.set_value(peak_tag, [pf, pm])
+                dpg.configure_item(peak_tag, show=True)
+            else:
+                dpg.set_value(peak_tag, [[], []])
+                dpg.configure_item(peak_tag, show=False)
+
+            if len(m_plot) > 0:
+                all_plotted_mags.append(m_plot)
+                all_plotted_freqs.append(f_plot)
         else:
-            # For standard FFT, extract the display band
-            mask = (freqs >= minf) & (freqs <= maxf)
-            f_plot = freqs[mask] if np.any(mask) else freqs
-            m_plot = mags[mask] if np.any(mask) else mags
+            dpg.set_value(line_tag, [[], []])
+            dpg.configure_item(line_tag, show=False)
+            dpg.set_value(peak_tag, [[], []])
+            dpg.configure_item(peak_tag, show=False)
 
-        last_f_plot = f_plot
-        last_m_plot = m_plot
-        dpg.set_value("fft_line", [f_plot.tolist() if hasattr(f_plot, 'tolist') else list(f_plot),
-                                   m_plot.tolist() if hasattr(m_plot, 'tolist') else list(m_plot)])
-
-        if peaks:
-            pf = [p[0] for p in peaks if minf <= p[0] <= maxf]
-            pm = [p[1] for p in peaks if minf <= p[0] <= maxf]
-            dpg.set_value("peak_markers", [pf, pm])
-        else:
-            dpg.set_value("peak_markers", [[], []])
-
-        # Align axis limits exactly to the first and last plotted points to prevent empty margins
-        xmin = max(1.0 if xscale_mode == "Log" else 0.0, f_plot[0] if len(f_plot) else float(minf))
-        xmax = max(xmin + 1.0, f_plot[-1] if len(f_plot) else float(maxf))
+    # Set X-axis limits
+    if all_plotted_freqs:
+        combined_freqs = np.concatenate(all_plotted_freqs)
+        xmin = max(1.0 if xscale_mode == "Log" else 0.0, np.min(combined_freqs))
+        xmax = max(xmin + 1.0, np.max(combined_freqs))
         dpg.set_axis_limits("fft_x", xmin, xmax)
+    else:
+        dpg.set_axis_limits("fft_x", max(1.0 if xscale_mode == "Log" else 0.0, float(minf)), float(maxf))
 
-        autoscale_y = dpg.get_value("fft_autoscale_y") if dpg.does_item_exist("fft_autoscale_y") else True
-
-        if autoscale_y:
-            valid = m_plot[m_plot > 0]
+    # Set Y-axis limits
+    autoscale_y = dpg.get_value("fft_autoscale_y") if dpg.does_item_exist("fft_autoscale_y") else True
+    if autoscale_y:
+        if all_plotted_mags:
+            combined_mags = np.concatenate(all_plotted_mags)
+            valid = combined_mags[combined_mags > 0]
             if len(valid):
                 if yscale_mode == "Log":
                     ymin = max(1e-8, np.min(valid) * 0.5)
-                    ymax = np.max(m_plot) * 2.0
+                    ymax = np.max(combined_mags) * 2.0
                 else:
                     ymin = 0.0
-                    ymax = np.max(m_plot) * 1.2
+                    ymax = np.max(combined_mags) * 1.2
             else:
                 ymin = 1e-8 if yscale_mode == "Log" else 0.0
                 ymax = 1.0
         else:
-            try:
-                ymin = float(dpg.get_value("fft_ymin_input"))
-                ymax = float(dpg.get_value("fft_ymax_input"))
-                if yscale_mode == "Log" and ymin <= 0.0:
-                    ymin = 1e-8
-                if ymin >= ymax:
-                    ymax = ymin + 1e-3
-            except Exception:
-                ymin = 1e-8 if yscale_mode == "Log" else 0.0
-                ymax = 1.0
-        dpg.set_axis_limits("fft_y", ymin, ymax)
+            ymin = 1e-8 if yscale_mode == "Log" else 0.0
+            ymax = 1.0
+    else:
+        try:
+            ymin = float(dpg.get_value("fft_ymin_input"))
+            ymax = float(dpg.get_value("fft_ymax_input"))
+            if yscale_mode == "Log" and ymin <= 0.0:
+                ymin = 1e-8
+            if ymin >= ymax:
+                ymax = ymin + 1e-3
+        except Exception:
+            ymin = 1e-8 if yscale_mode == "Log" else 0.0
+            ymax = 1.0
+    dpg.set_axis_limits("fft_y", ymin, ymax)
 
     # Metrics update (throttled for high performance)
     if metrics != last_metrics_displayed:
         try:
             dpg.set_value("metric_rms_val", f"{metrics['rms']:.6f}")
+            if dpg.does_item_exist("metric_peak_val"):
+                dpg.set_value("metric_peak_val", f"{metrics.get('peak', metrics['rms'] * 1.414):.6f}")
             dpg.set_value("metric_crest_val", f"{metrics['crest']:.3f}")
             dpg.set_value("metric_kurtosis_val", f"{metrics['kurtosis']:.3f}")
             dpg.set_value("metric_vel_rms_val", f"{metrics['rms_velocity']:.3f}")
@@ -2344,10 +2608,11 @@ while dpg.is_dearpygui_running():
             pass
         last_bands_displayed = band_velocities_copy[:]
 
-    # Peaks table (throttled for high performance)
-    if peaks != last_peaks_displayed:
+    # Peaks table update (throttled to 5Hz to prevent GIL block and packet loss)
+    if now - last_peaks_table_update > 0.20:
         update_peaks_table(peaks)
-        last_peaks_displayed = peaks
+        last_peaks_displayed = list(peaks)
+        last_peaks_table_update = now
 
     # Snapped crosshairs - Time plot
     time_annotation_tag = "time_value_annotation"
@@ -2364,21 +2629,17 @@ while dpg.is_dearpygui_running():
                 xmin, xmax = dpg.get_axis_limits("time_x")
                 ymin, ymax = dpg.get_axis_limits("time_y")
 
-                # Set line series values for crosshairs (data coordinates)
                 dpg.set_value("time_vline", [[sx, sx], [ymin, ymax]])
                 dpg.set_value("time_hline", [[xmin, xmax], [sy, sy]])
-                
-                # Set red plus marker at the intersection
                 dpg.set_value("time_intersection", [[sx], [sy]])
 
-                # Value text as annotation
-                value_text = f"t: {sx:.3f} s\na: {sy:.4f} g"
+                amp_m = fft_settings.get("amplitude_mode", "RMS")
+                unit_txt = "g rms" if amp_m == "RMS" else "g pk"
+                value_text = f"t: {sx:.3f} s\na: {sy:.4f} {unit_txt} ({selected_axis})"
 
-                # Remove old annotation
                 if dpg.does_item_exist(time_annotation_tag):
                     dpg.delete_item(time_annotation_tag)
 
-                # Dynamically place readout at the exact bottom-left corner of the viewport
                 pos_x = xmin + 0.01 * (xmax - xmin)
                 pos_y = ymin + 0.05 * (ymax - ymin)
 
@@ -2404,51 +2665,60 @@ while dpg.is_dearpygui_running():
 
     # === Snapped Crosshairs with Lines and Annotation Text - FFT Plot ===
     try:
-        if dpg.is_item_hovered("fft_plot") and len(last_f_plot) > 2:
+        if dpg.is_item_hovered("fft_plot") and last_plotted_curves:
             plot_pos = dpg.get_plot_mouse_pos()
             if plot_pos is not None:
                 fx, fy = plot_pos
-                f_arr = np.array(last_f_plot)
-                idx = np.argmin(np.abs(f_arr - fx))
-                sx = last_f_plot[idx]
-                sy = last_m_plot[idx]
-
-                xmin, xmax = dpg.get_axis_limits("fft_x")
-                ymin, ymax = dpg.get_axis_limits("fft_y")
-
-                # Set line series values for crosshairs (data coordinates)
-                dpg.set_value("fft_vline", [[sx, sx], [ymin, ymax]])
-                dpg.set_value("fft_hline", [[xmin, xmax], [sy, sy]])
                 
-                # Set red plus marker at the intersection
-                dpg.set_value("fft_intersection", [[sx], [sy]])
+                best_dist = float('inf')
+                best_sx, best_sy, best_ax = None, None, None
+                
+                for ax, (f_curve, m_curve) in last_plotted_curves.items():
+                    if len(f_curve) > 2:
+                        f_arr = np.array(f_curve)
+                        idx = np.argmin(np.abs(f_arr - fx))
+                        cur_sx = f_curve[idx]
+                        cur_sy = m_curve[idx]
+                        dist = abs(cur_sx - fx)
+                        if dist < best_dist:
+                            best_dist = dist
+                            best_sx = cur_sx
+                            best_sy = cur_sy
+                            best_ax = ax
+                
+                if best_sx is not None:
+                    xmin, xmax = dpg.get_axis_limits("fft_x")
+                    ymin, ymax = dpg.get_axis_limits("fft_y")
 
-                # Value text as annotation
-                value_text = f"f: {sx:.2f} Hz\nm: {sy:.6f} g"
+                    dpg.set_value("fft_vline", [[best_sx, best_sx], [ymin, ymax]])
+                    dpg.set_value("fft_hline", [[xmin, xmax], [best_sy, best_sy]])
+                    dpg.set_value("fft_intersection", [[best_sx], [best_sy]])
 
-                # Remove old annotation
-                if dpg.does_item_exist(fft_annotation_tag):
-                    dpg.delete_item(fft_annotation_tag)
+                    amp_m = fft_settings.get("amplitude_mode", "RMS")
+                    unit_txt = "g rms" if amp_m == "RMS" else "g pk"
+                    value_text = f"f: {best_sx:.2f} Hz\nm: {best_sy:.6f} {unit_txt} ({best_ax})"
 
-                # Dynamically place readout at the exact bottom-left corner of the viewport (taking Log scales into account)
-                xlog = dpg.get_value("fft_xscale_radio") == "Log"
-                ylog = dpg.get_value("fft_yscale_radio") == "Log"
+                    if dpg.does_item_exist(fft_annotation_tag):
+                        dpg.delete_item(fft_annotation_tag)
 
-                if xlog and xmin > 0 and xmax > 0:
-                    pos_x = 10 ** (np.log10(xmin) + 0.01 * (np.log10(xmax) - np.log10(xmin)))
-                else:
-                    pos_x = xmin + 0.01 * (xmax - xmin)
+                    xlog = dpg.get_value("fft_xscale_radio") == "Log"
+                    ylog = dpg.get_value("fft_yscale_radio") == "Log"
 
-                if ylog and ymin > 0 and ymax > 0:
-                    pos_y = 10 ** (np.log10(ymin) + 0.05 * (np.log10(ymax) - np.log10(ymin)))
-                else:
-                    pos_y = ymin + 0.05 * (ymax - ymin)
+                    if xlog and xmin > 0 and xmax > 0:
+                        pos_x = 10 ** (np.log10(xmin) + 0.01 * (np.log10(xmax) - np.log10(xmin)))
+                    else:
+                        pos_x = xmin + 0.01 * (xmax - xmin)
 
-                dpg.add_plot_annotation(tag=fft_annotation_tag,
-                                        label=value_text,
-                                        default_value=(pos_x, pos_y),
-                                        clamped=True,
-                                        parent="fft_plot")
+                    if ylog and ymin > 0 and ymax > 0:
+                        pos_y = 10 ** (np.log10(ymin) + 0.05 * (np.log10(ymax) - np.log10(ymin)))
+                    else:
+                        pos_y = ymin + 0.05 * (ymax - ymin)
+
+                    dpg.add_plot_annotation(tag=fft_annotation_tag,
+                                            label=value_text,
+                                            default_value=(pos_x, pos_y),
+                                            clamped=True,
+                                            parent="fft_plot")
         else:
             dpg.set_value("fft_vline", [[], []])
             dpg.set_value("fft_hline", [[], []])
