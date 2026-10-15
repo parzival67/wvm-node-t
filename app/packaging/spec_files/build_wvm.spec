@@ -10,6 +10,8 @@ a = Analysis(
     binaries=[],
     datas=[
         ('../../assets/fonts', 'fonts'),
+        ('../../assets/vibration_streaming_logo.ico', '.'),
+        ('../../assets/vibration_streaming_logo.png', '.'),
     ],
     hiddenimports=[
         'dearpygui',
@@ -53,7 +55,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon='../../assets/icon.ico',
+    icon='../../assets/vibration_streaming_logo.ico',
 )
 
 coll = COLLECT(

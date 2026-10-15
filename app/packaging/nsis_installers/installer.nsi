@@ -18,6 +18,8 @@ InstallDir "$PROGRAMFILES\WVM"
 RequestExecutionLevel admin
 
 ; MUI Settings
+!define MUI_ICON "..\..\assets\vibration_streaming_logo.ico"
+!define MUI_UNICON "..\..\assets\vibration_streaming_logo.ico"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
@@ -37,11 +39,11 @@ Section "Install Application"
     
     ; Create Start Menu shortcuts
     CreateDirectory "$SMPROGRAMS\WVM"
-    CreateShortCut "$SMPROGRAMS\WVM\WVM.lnk" "$INSTDIR\WVM.exe"
+    CreateShortCut "$SMPROGRAMS\WVM\WVM.lnk" "$INSTDIR\WVM.exe" "" "$INSTDIR\_internal\vibration_streaming_logo.ico" 0
     CreateShortCut "$SMPROGRAMS\WVM\Uninstall.lnk" "$INSTDIR\Uninstall.exe"
     
     ; Create Desktop shortcut
-    CreateShortCut "$DESKTOP\WVM.lnk" "$INSTDIR\WVM.exe"
+    CreateShortCut "$DESKTOP\WVM.lnk" "$INSTDIR\WVM.exe" "" "$INSTDIR\_internal\vibration_streaming_logo.ico" 0
     
     ; Create uninstaller
     WriteUninstaller "$INSTDIR\Uninstall.exe"

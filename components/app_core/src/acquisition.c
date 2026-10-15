@@ -4,6 +4,7 @@
 #include "driver/spi_master.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
@@ -34,6 +35,13 @@ static volatile uint64_t g_last_activity_us = 0;
 // UDP socket and configuration
 static int udp_sock = -1;
 static struct sockaddr_in g_udp_dest;
+
+// Live streaming telemetry counters
+static volatile uint32_t g_debug_pkts_sent = 0;
+static volatile uint32_t g_debug_samples_read = 0;
+static volatile int g_debug_sendto_err = 0;
+static volatile uint16_t g_debug_last_level = 0;
+static volatile int32_t g_debug_status_ret = 0;
 
 // Calibration state
 #define NVS_CAL_NAMESPACE "iis3dwb_cal"
@@ -139,14 +147,37 @@ void acquisition_init(void) {
   ESP_LOGI(TAG, "Loaded full-scale: +/-%dg", saved_fs);
 
   g_last_activity_us = esp_timer_get_time();
-  fifo_queue = xQueueCreate(128, sizeof(fifo_packet_t));
+
+  // Allocate FreeRTOS queue in PSRAM to conserve internal SRAM
+  static uint8_t *s_queue_storage = NULL;
+  static StaticQueue_t *s_queue_struct = NULL;
+
+  if (s_queue_storage == NULL) {
+    s_queue_storage = (uint8_t *)heap_caps_malloc(256 * sizeof(fifo_packet_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  }
+  if (s_queue_struct == NULL) {
+    s_queue_struct = (StaticQueue_t *)heap_caps_malloc(sizeof(StaticQueue_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  }
+
+  if (s_queue_storage && s_queue_struct) {
+    fifo_queue = xQueueCreateStatic(256, sizeof(fifo_packet_t), s_queue_storage, s_queue_struct);
+    ESP_LOGI(TAG, "fifo_queue created statically in PSRAM (256 packets, %u KB)", (unsigned)(256 * sizeof(fifo_packet_t) / 1024));
+  } else {
+    ESP_LOGW(TAG, "PSRAM static queue alloc failed (storage=%p, struct=%p), falling back to internal RAM",
+             s_queue_storage, s_queue_struct);
+    fifo_queue = xQueueCreate(32, sizeof(fifo_packet_t));
+  }
+
+  if (fifo_queue == NULL) {
+    ESP_LOGE(TAG, "CRITICAL: Failed to allocate fifo_queue!");
+  }
 
   // Start background FreeRTOS tasks
   extern void sensor_task(void *pvParameters);
   extern void transmission_task(void *pvParameters);
-  xTaskCreatePinnedToCore(sensor_task, "Sensor", 8192, &dev_ctx, 5,
-                          &sensor_task_handle, 0);
-  xTaskCreatePinnedToCore(transmission_task, "UDP_Tx", 12288, NULL, 4, NULL, 1);
+  xTaskCreatePinnedToCore(sensor_task, "Sensor", 8192, &dev_ctx, 6,
+                          &sensor_task_handle, 1);
+  xTaskCreatePinnedToCore(transmission_task, "UDP_Tx", 12288, NULL, 5, NULL, 0);
 }
 
 void acquisition_start_streaming(const char *target_ip, uint16_t target_port) {
@@ -154,10 +185,14 @@ void acquisition_start_streaming(const char *target_ip, uint16_t target_port) {
     return;
   }
 
-  // Set destination
+  // Sanitize target IP & port with NVS fallbacks
+  const char *ip_to_use = (target_ip && strlen(target_ip) > 0) ? target_ip : g_device_config.udp_target_ip;
+  uint16_t port_to_use = (target_port > 0) ? target_port : g_device_config.udp_port;
+
+  memset(&g_udp_dest, 0, sizeof(g_udp_dest));
   g_udp_dest.sin_family = AF_INET;
-  g_udp_dest.sin_port = htons(target_port);
-  g_udp_dest.sin_addr.s_addr = inet_addr(target_ip);
+  g_udp_dest.sin_port = htons(port_to_use);
+  g_udp_dest.sin_addr.s_addr = inet_addr(ip_to_use);
 
   // Open socket if closed
   if (udp_sock < 0) {
@@ -200,6 +235,9 @@ void acquisition_stop_streaming(void) {
   }
   streaming_enabled = false;
   sensor_power_down(&dev_ctx);
+  if (fifo_queue != NULL) {
+    xQueueReset(fifo_queue);
+  }
   ESP_LOGI(TAG, "Acquisition stopped.");
 }
 
@@ -426,28 +464,25 @@ void sensor_task(void *pvParameters) {
       continue;
     }
 
-    // Check for FIFO overrun and level
+    // Check for FIFO level and status
     iis3dwb_fifo_status_t fifo_status;
-    if (iis3dwb_fifo_status_get(ctx, &fifo_status) != 0) {
-      vTaskDelay(pdMS_TO_TICKS(5));
+    int32_t s_ret = iis3dwb_fifo_status_get(ctx, &fifo_status);
+    g_debug_status_ret = s_ret;
+    if (s_ret != 0) {
+      vTaskDelay(pdMS_TO_TICKS(1));
       continue;
     }
     uint16_t level = fifo_status.fifo_level;
+    g_debug_last_level = level;
 
     if (fifo_status.fifo_ovr) {
       g_fifo_overrun_count++;
-      ESP_LOGE(TAG, "FIFO OVERRUN #%lu — resetting FIFO",
-               (unsigned long)g_fifo_overrun_count);
-      iis3dwb_fifo_mode_set(ctx, IIS3DWB_BYPASS_MODE);
-      vTaskDelay(pdMS_TO_TICKS(1));
-      iis3dwb_fifo_mode_set(ctx, IIS3DWB_STREAM_MODE);
-      accum_count = 0;
-      continue;
     }
 
-    if (level >= 64) {
+    if (level >= 32) {
       uint16_t to_read = (level > FIFO_BATCH_SIZE) ? FIFO_BATCH_SIZE : level;
       if (iis3dwb_fifo_out_multi_raw_get(ctx, g_raw_fifo, to_read) == 0) {
+        g_debug_samples_read += to_read;
         uint64_t t2 = esp_timer_get_time();
 
         for (uint16_t i = 0; i < to_read; i++) {
@@ -461,14 +496,14 @@ void sensor_task(void *pvParameters) {
 
           if (accum_count >= SAMPLES_PER_PACKET) {
             fifo_packet_t *pkt = &pkt_buf[pkt_idx];
-            pkt->seq = packet_seq++;
+            pkt->seq = packet_seq;
             memcpy(pkt->data, accum_buf, sizeof(pkt->data));
             pkt->full_scale_g = (uint16_t)fs_to_int(g_full_scale);
             pkt->timestamp_us = t2;
             pkt->axis = 'A'; // 'A' = All 3 axes
 
-            if (xQueueSend(fifo_queue, pkt, 0) != pdPASS) {
-              // Queue full, packet dropped
+            if (fifo_queue && xQueueSend(fifo_queue, pkt, pdMS_TO_TICKS(20)) == pdPASS) {
+              packet_seq++;
             }
             pkt_idx ^= 1;
             accum_count = 0;
@@ -477,9 +512,9 @@ void sensor_task(void *pvParameters) {
 
         g_last_activity_us = t2;
       }
-      taskYIELD();
+      vTaskDelay(pdMS_TO_TICKS(1));
     } else {
-      vTaskDelay(pdMS_TO_TICKS(2));
+      vTaskDelay(pdMS_TO_TICKS(1));
     }
   }
 }
@@ -487,13 +522,22 @@ void sensor_task(void *pvParameters) {
 void transmission_task(void *pvParameters) {
   fifo_packet_t pkt;
   while (1) {
-    if (xQueueReceive(fifo_queue, &pkt, pdMS_TO_TICKS(100)) == pdPASS &&
-        streaming_enabled && wifi_manager_is_connected() && udp_sock >= 0) {
+    if (!streaming_enabled || !wifi_manager_is_connected() || udp_sock < 0 || fifo_queue == NULL) {
+      vTaskDelay(pdMS_TO_TICKS(10));
+      continue;
+    }
+
+    if (xQueueReceive(fifo_queue, &pkt, pdMS_TO_TICKS(50)) == pdPASS) {
+      if (!streaming_enabled || udp_sock < 0) {
+        continue;
+      }
 
       int ret = sendto(udp_sock, &pkt, sizeof(pkt), 0,
                        (struct sockaddr *)&g_udp_dest, sizeof(g_udp_dest));
-      if (ret < 0) {
-        ESP_LOGE(TAG, "sendto failed: errno=%d (%s)", errno, strerror(errno));
+      if (ret >= 0) {
+        g_debug_pkts_sent++;
+      } else {
+        g_debug_sendto_err = errno;
       }
     }
   }
@@ -627,5 +671,28 @@ void acquisition_get_calibration_offsets(float *x_mg, float *y_mg, float *z_mg, 
   if (y_mg) *y_mg = g_cal_offset_y_mg;
   if (z_mg) *z_mg = g_cal_offset_z_mg;
   if (active) *active = g_calibration_active;
+}
+
+void acquisition_get_debug_stats(uint32_t *tx_cnt, uint32_t *samples_cnt, uint16_t *q_len, uint16_t *last_level, int *last_errno, int32_t *status_ret) {
+  if (tx_cnt) *tx_cnt = g_debug_pkts_sent;
+  if (samples_cnt) *samples_cnt = g_debug_samples_read;
+  if (q_len) *q_len = fifo_queue ? (uint16_t)uxQueueMessagesWaiting(fifo_queue) : 0;
+  if (last_level) *last_level = g_debug_last_level;
+  if (last_errno) *last_errno = g_debug_sendto_err;
+  if (status_ret) *status_ret = g_debug_status_ret;
+}
+
+void acquisition_get_reg_dump(uint8_t *ctrl1, uint8_t *fctrl3, uint8_t *fctrl4, uint8_t *stat, uint16_t *fstat) {
+  uint8_t c1=0, fc3=0, fc4=0, st=0, fs[2]={0};
+  iis3dwb_read_reg(&dev_ctx, IIS3DWB_CTRL1_XL, &c1, 1);
+  iis3dwb_read_reg(&dev_ctx, IIS3DWB_FIFO_CTRL3, &fc3, 1);
+  iis3dwb_read_reg(&dev_ctx, IIS3DWB_FIFO_CTRL4, &fc4, 1);
+  iis3dwb_read_reg(&dev_ctx, IIS3DWB_STATUS_REG, &st, 1);
+  iis3dwb_read_reg(&dev_ctx, IIS3DWB_FIFO_STATUS1, fs, 2);
+  if (ctrl1) *ctrl1 = c1;
+  if (fctrl3) *fctrl3 = fc3;
+  if (fctrl4) *fctrl4 = fc4;
+  if (stat) *stat = st;
+  if (fstat) *fstat = (uint16_t)fs[0] | ((uint16_t)fs[1] << 8);
 }
 

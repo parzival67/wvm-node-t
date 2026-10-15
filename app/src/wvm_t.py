@@ -22,6 +22,7 @@ from scipy import signal
 from scipy.integrate import cumulative_trapezoid
 import sys
 import ctypes
+import bisect
 import paho.mqtt.client as mqtt
 import json
 import tkinter as tk
@@ -223,6 +224,8 @@ def reconnect_mqtt_callback():
 
 def device_selected(sender, value):
     global ESP_CONTROL_IP, SELECTED_DEVICE_NAME
+    if running and value != SELECTED_DEVICE_NAME:
+        stop_streaming()
     SELECTED_DEVICE_NAME = value
     with discovered_lock:
         device_info = discovered_devices.get(value)
@@ -263,7 +266,7 @@ CURRENT_FS = "4"
 MAX_POINTS  = 300000
 DT          = 1.0 / 26666.666
 VIEW_WINDOW = 1.0
-PLOT_POINT_BUDGET = 2400
+PLOT_POINT_BUDGET = 5000
 
 DEFAULT_AXIS = "Z"
 DEFAULT_FFT_SIZE = 16384
@@ -311,6 +314,9 @@ unpack_fn   = struct.Struct(PACK_FORMAT).unpack
 data_lock = threading.Lock()
 # Timestamp of the last received UDP packet
 last_udp_time = 0.0
+# Currently streaming target IP and socket instance
+active_stream_ip = None
+udp_sock_instance = None
 # Track whether the mouse cursor is currently hidden using ctypes
 cursor_hidden = False
 # EMA smoothed limits for time series Y-axis autoscaling
@@ -326,6 +332,7 @@ fft_results_dict = {
     "Y": (np.array([]), np.array([]), []),
     "Z": (np.array([]), np.array([]), []),
 }
+fft_calc_version = 0
 fft_is_invalid = False
 signal_metrics = {"rms": 0.0, "crest": 0.0, "kurtosis": 0.0, "rms_velocity": 0.0}
 band_velocities = [0.0] * len(SPECTRAL_BANDS)
@@ -421,21 +428,65 @@ time_y_was_fixed = True  # To detect transition from fixed to free
 # ===============================================
 
 def resource_path(relative_path):
+    if hasattr(sys, "_MEIPASS"):
+        p = os.path.join(sys._MEIPASS, relative_path)
+        if os.path.exists(p):
+            return p
+    if getattr(sys, 'frozen', False):
+        exe_dir = os.path.dirname(sys.executable)
+        for sub in ['', '_internal', 'assets']:
+            p = os.path.join(exe_dir, sub, relative_path)
+            if os.path.exists(p):
+                return p
+    current_dir = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.path.abspath(os.path.join(current_dir, "..", "assets", relative_path)),
+        os.path.abspath(os.path.join(current_dir, "assets", relative_path)),
+        os.path.abspath(os.path.join(current_dir, relative_path)),
+        os.path.abspath(os.path.join(os.path.abspath("."), "assets", relative_path)),
+        os.path.abspath(os.path.join(os.path.abspath("."), relative_path)),
+    ]
+    for c in candidates:
+        if os.path.exists(c):
+            return c
+    return relative_path
+
+def apply_windows_icon(title, ico_path):
+    if os.name != "nt" or not ico_path or not os.path.exists(ico_path):
+        return False
     try:
-        base_path = sys._MEIPASS
-        return os.path.join(base_path, relative_path)
-    except Exception:
-        # Development mode path:
-        # If we are in app/src/wvm_t.py, assets are in ../assets/
-        current_dir = os.path.dirname(os.path.abspath(__file__))
-        path_in_assets = os.path.abspath(os.path.join(current_dir, "..", "assets", relative_path))
-        if os.path.exists(path_in_assets):
-            return path_in_assets
-        # Sibling path fallback
-        path_sibling = os.path.abspath(os.path.join(current_dir, relative_path))
-        if os.path.exists(path_sibling):
-            return path_sibling
-        return os.path.join(os.path.abspath("."), relative_path)
+        import ctypes
+        WM_SETICON = 0x0080
+        ICON_SMALL = 0
+        ICON_BIG = 1
+        IMAGE_ICON = 1
+        LR_LOADFROMFILE = 0x00000010
+        GCLP_HICON = -14
+        GCLP_HICONSM = -34
+
+        hwnd = ctypes.windll.user32.FindWindowW(None, title)
+        if not hwnd:
+            hwnd = ctypes.windll.user32.GetActiveWindow()
+        if hwnd:
+            abs_ico = os.path.abspath(ico_path)
+            h_big = ctypes.windll.user32.LoadImageW(None, abs_ico, IMAGE_ICON, 32, 32, LR_LOADFROMFILE)
+            h_sm = ctypes.windll.user32.LoadImageW(None, abs_ico, IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
+            if h_big:
+                ctypes.windll.user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, h_big)
+                try:
+                    ctypes.windll.user32.SetClassLongPtrW(hwnd, GCLP_HICON, h_big)
+                except Exception:
+                    ctypes.windll.user32.SetClassLongW(hwnd, GCLP_HICON, h_big)
+            if h_sm:
+                ctypes.windll.user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, h_sm)
+                try:
+                    ctypes.windll.user32.SetClassLongPtrW(hwnd, GCLP_HICONSM, h_sm)
+                except Exception:
+                    ctypes.windll.user32.SetClassLongW(hwnd, GCLP_HICONSM, h_sm)
+            return True
+    except Exception as e:
+        print(f"[ICON] Warning: Failed to apply Win32 window icon: {e}")
+    return False
 
 def get_all_local_ips():
     ips = set()
@@ -643,6 +694,12 @@ def clear_data_buffers():
         global_time = 0.0
         total_samples_received = 0
         lost_packets_counter = 0
+    # Also drain data_queue to prevent old packets leaking into new session
+    while not data_queue.empty():
+        try:
+            data_queue.get_nowait()
+        except Exception:
+            break
 
 def axis_changed(sender, value):
     hx = dpg.get_value("cfg_axis_x") if dpg.does_item_exist("cfg_axis_x") else True
@@ -659,6 +716,18 @@ def axis_changed(sender, value):
     active_axes = [ax for ax in ["X", "Y", "Z"] if (dpg.does_item_exist(f"cfg_axis_{ax.lower()}") and dpg.get_value(f"cfg_axis_{ax.lower()}"))]
     axes_str = ",".join(active_axes) if active_axes else "Z"
     update_status(f"FFT Axes: {axes_str}")
+
+def time_axis_changed(sender, value):
+    try:
+        if dpg.does_item_exist("line_signal"):
+            dpg.configure_item("line_signal", label=f"Signal ({value})")
+            theme_map = {"X": "fft_x_theme", "Y": "fft_y_theme", "Z": "fft_z_theme"}
+            target_theme = theme_map.get(value, "fft_z_theme")
+            if dpg.does_item_exist(target_theme):
+                dpg.bind_item_theme("line_signal", target_theme)
+        update_status(f"Time Domain: {value}-Axis active")
+    except Exception as e:
+        print(f"[TIME AXIS ERR] {e}")
 
 # ===============================================
 # STREAM CONTROL
@@ -694,8 +763,41 @@ def fs_changed(sender, value):
             pass
         update_status(f"✗ Failed to set FS: No ESP32 Response", (255, 100, 100))
 
+def drain_udp_socket():
+    """Flush any queued packets from the OS UDP receive buffer."""
+    global udp_sock_instance
+    if udp_sock_instance:
+        try:
+            udp_sock_instance.setblocking(False)
+            while True:
+                data = udp_sock_instance.recv(4096)
+                if not data:
+                    break
+        except Exception:
+            pass
+        finally:
+            try:
+                udp_sock_instance.settimeout(1.0)
+            except Exception:
+                pass
+
 def start_streaming():
-    global running, ESP_CONTROL_IP
+    global running, ESP_CONTROL_IP, active_stream_ip
+    stop_streaming()
+    time.sleep(0.05)
+
+    # Explicitly send STOP to every discovered node (except current) via MQTT
+    try:
+        if mqtt_client and mqtt_connected:
+            passkey = dpg.get_value("mqtt_passkey_input") if dpg.does_item_exist("mqtt_passkey_input") else MQTT_PASSKEY
+            with discovered_lock:
+                dev_list = list(discovered_devices.keys())
+            for dev in dev_list:
+                if dev != SELECTED_DEVICE_NAME:
+                    mqtt_client.publish(f"wvm/{dev}/command", f"{passkey} STOP", qos=1)
+    except Exception:
+        pass
+
     clear_data_buffers()
     
     target_ip = ESP_CONTROL_IP
@@ -711,25 +813,30 @@ def start_streaming():
             target_ip = val
             ESP_CONTROL_IP = target_ip
 
+    active_stream_ip = target_ip
+    drain_udp_socket()
+
     local_ip = detect_local_ip(target_ip)
-    print(f"[STREAM] Starting UDP stream -> target: {target_ip}, local PC IP: {local_ip}:{UDP_PORT}")
+    print(f"[STREAM] Starting UDP stream -> target: {target_ip} ({SELECTED_DEVICE_NAME}), local PC IP: {local_ip}:{UDP_PORT}")
     resp = send_command(f"START {local_ip}:{UDP_PORT}")
     running = True
     active_axes = [ax for ax in ["X", "Y", "Z"] if (dpg.does_item_exist(f"cfg_axis_{ax.lower()}") and dpg.get_value(f"cfg_axis_{ax.lower()}"))]
     axes_str = ",".join(active_axes) if active_axes else "ALL"
-    send_command("SET_AXIS ALL")
+    send_command(f"SET_AXIS {active_axes[0] if active_axes else 'Z'}")
     if "OK" in resp:
         update_status(f"Streaming on port {UDP_PORT} ({axes_str})...", (100, 255, 100))
     else:
         update_status(f"Streaming (UDP port {UDP_PORT}, {axes_str})", (255, 200, 100))
 
 def stop_streaming():
-    global running
+    global running, active_stream_ip
     running = False
+    active_stream_ip = None
     try:
         send_command("STOP")
     except Exception:
         pass
+    drain_udp_socket()
     update_status("Stopped", (255, 150, 100))
 
 # ===============================================
@@ -795,30 +902,31 @@ def connection_monitor_thread():
 # ===============================================
 
 def udp_thread():
-    global last_udp_time, lost_packets_counter, ESP_CONTROL_IP
+    global last_udp_time, lost_packets_counter, active_stream_ip, udp_sock_instance, ESP_CONTROL_IP
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    # Enlarge OS receive buffer to 2MB for ultra-low latency & zero loss
+    # Enlarge OS receive buffer to 4MB for zero packet loss
     try:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2048 * 1024)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096 * 1024)
         actual = sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
         print(f"[UDP] SO_RCVBUF set to {actual} bytes")
     except Exception as e:
         print(f"[UDP] WARNING: Could not enlarge recv buffer: {e}")
     sock.bind(("", UDP_PORT))
     sock.settimeout(1.0)
+    udp_sock_instance = sock
     print("[UDP] Listening on port", UDP_PORT)
 
     expected_seq = None
     reorder_buffer = {}
-    MAX_REORDER_BUF = 32
 
     last_seqs = deque(maxlen=5)
     seq_check_bypassed = False
+    last_gap_log_time = 0.0
 
     while True:
         if not running:
-            time.sleep(0.05)
+            time.sleep(0.02)
             expected_seq = None
             reorder_buffer.clear()
             last_seqs.clear()
@@ -826,16 +934,20 @@ def udp_thread():
             continue
         try:
             data, addr = sock.recvfrom(PACK_SIZE)
-            with discovered_lock:
-                valid_ips = {info["ip"] for info in discovered_devices.values()}
-            if ESP_CONTROL_IP:
-                valid_ips.add(ESP_CONTROL_IP)
-            if addr[0] not in valid_ips:
-                continue
-            if ESP_CONTROL_IP != addr[0]:
-                ESP_CONTROL_IP = addr[0]
             if len(data) != PACK_SIZE:
                 continue
+
+            # Auto-align target if sender is an active WVM node or if current target is unresponsive
+            target = active_stream_ip or ESP_CONTROL_IP
+            if target and addr[0] != target:
+                if (time.time() - last_udp_time > 2.0):
+                    print(f"[UDP] Receiving data from node at {addr[0]} -> auto-switching target")
+                    active_stream_ip = addr[0]
+                    ESP_CONTROL_IP = addr[0]
+                    target = addr[0]
+                else:
+                    continue
+
             last_udp_time = time.time()
             seq, *rest = unpack_fn(data)
             raw = rest[:-3]
@@ -857,13 +969,16 @@ def udp_thread():
 
             if expected_seq is None:
                 expected_seq = seq
-                print(f"[UDP] Initialized expected_seq to {expected_seq}")
+                print(f"[UDP] Initialized expected_seq to {expected_seq} for {addr[0]}")
 
             diff = (seq - expected_seq) & 0xFFFFFFFF
 
             # Reset sequence tracking on huge jump (device reboot or long disconnection)
-            if diff > 5000 and ((expected_seq - seq) & 0xFFFFFFFF) > 5000:
-                print(f"[UDP] Large sequence gap detected (expected {expected_seq}, got {seq}). Resetting sequence tracking.")
+            if diff > 500 and ((expected_seq - seq) & 0xFFFFFFFF) > 500:
+                now_t = time.time()
+                if now_t - last_gap_log_time > 1.0:
+                    print(f"[UDP] Large sequence gap detected (expected {expected_seq}, got {seq}). Resetting sequence tracking.")
+                    last_gap_log_time = now_t
                 reorder_buffer.clear()
                 expected_seq = seq
                 diff = 0
@@ -877,7 +992,8 @@ def udp_thread():
 
                 # Flush contiguous buffered packets
                 while expected_seq in reorder_buffer:
-                    r, fs, s, ax = reorder_buffer.pop(expected_seq)
+                    entry = reorder_buffer.pop(expected_seq)
+                    r, fs, s, ax = entry[:4]
                     try:
                         data_queue.put_nowait((r, fs, s, ax))
                     except queue.Full:
@@ -885,32 +1001,46 @@ def udp_thread():
                     expected_seq = (expected_seq + 1) & 0xFFFFFFFF
 
             elif diff < 0x80000000:
-                if diff < 2000:
-                    reorder_buffer[seq] = (raw, fs_raw, seq, axis_raw)
-                    if len(reorder_buffer) >= MAX_REORDER_BUF:
-                        next_avail_seq = min(reorder_buffer.keys(), key=lambda k: (k - expected_seq) & 0xFFFFFFFF)
-                        gap = (next_avail_seq - expected_seq) & 0xFFFFFFFF
-                        lost_packets_counter += gap
-                        print(f"[UDP] Reorder buffer full. Flushing gap of {gap} lost packets (from {expected_seq} to {next_avail_seq - 1})")
-                        
-                        curr = expected_seq
-                        while curr != next_avail_seq:
-                            try:
-                                data_queue.put_nowait((None, None, curr, None))
-                            except queue.Full:
-                                pass
-                            curr = (curr + 1) & 0xFFFFFFFF
+                # Store packet with arrival timestamp
+                reorder_buffer[seq] = (raw, fs_raw, seq, axis_raw, time.time())
 
-                        expected_seq = next_avail_seq
-                        while expected_seq in reorder_buffer:
-                            r, fs, s, ax = reorder_buffer.pop(expected_seq)
+                oldest_seq = min(reorder_buffer.keys(), key=lambda k: (k - expected_seq) & 0xFFFFFFFF)
+                elapsed_wait = time.time() - reorder_buffer[oldest_seq][4]
+                max_diff = max((k - expected_seq) & 0xFFFFFFFF for k in reorder_buffer.keys())
+
+                # Allow 45ms (~6 packets) for Wi-Fi MAC layer retransmission, OR buffer depth limit (10 pkts)
+                if elapsed_wait >= 0.045 or len(reorder_buffer) >= 10 or max_diff >= 16:
+                    gap = (oldest_seq - expected_seq) & 0xFFFFFFFF
+                    if gap > 0:
+                        lost_packets_counter += gap
+                        now_t = time.time()
+                        if now_t - last_gap_log_time > 2.0:
+                            print(f"[UDP] Packet gap of {gap} lost packets (expected {expected_seq}, jumped to {oldest_seq})")
+                            last_gap_log_time = now_t
+
+                        # Push zero placeholders for confirmed lost packets to maintain exact timebase continuity
+                        for missing_seq in range(expected_seq, oldest_seq):
                             try:
-                                data_queue.put_nowait((r, fs, s, ax))
+                                data_queue.put_nowait((None, fs_raw, missing_seq, axis_raw))
                             except queue.Full:
                                 pass
-                            expected_seq = (expected_seq + 1) & 0xFFFFFFFF
+
+                    expected_seq = oldest_seq
+                    while expected_seq in reorder_buffer:
+                        entry = reorder_buffer.pop(expected_seq)
+                        r, fs, s, ax = entry[:4]
+                        try:
+                            data_queue.put_nowait((r, fs, s, ax))
+                        except queue.Full:
+                            pass
+                        expected_seq = (expected_seq + 1) & 0xFFFFFFFF
+
+                    # Purge any remaining stale keys
+                    stale_keys = [k for k in reorder_buffer.keys() if ((expected_seq - k) & 0xFFFFFFFF) < 0x80000000 and k != expected_seq]
+                    for k in stale_keys:
+                        del reorder_buffer[k]
             else:
-                # Past/duplicate packet
+                # Late packet arriving after its slot was already flushed
                 pass
 
         except (socket.timeout, queue.Full):
@@ -1189,7 +1319,7 @@ def compute_zoom_fft(block, fs, fc, BW, nfft, window_name, zero_padding=True):
     return freqs_shifted, mags
 
 def analysis_thread():
-    global fft_results_dict, signal_metrics, band_velocities, fft_is_invalid, reset_avg_flag, fft_peaks
+    global fft_results_dict, signal_metrics, band_velocities, fft_is_invalid, reset_avg_flag, fft_peaks, fft_calc_version
     
     last_fft_sample_index = 0
     avg_mags_dict = {"X": None, "Y": None, "Z": None}
@@ -1480,6 +1610,7 @@ def analysis_thread():
             with analysis_lock:
                 fft_results_dict = new_results
                 fft_peaks = combined_peaks
+                fft_calc_version += 1
                 if primary_metrics is not None:
                     signal_metrics = primary_metrics
                 if primary_band_vel is not None:
@@ -1493,43 +1624,92 @@ def analysis_thread():
 # ===============================================
 
 def downsample_for_plot(tlist, ylist, budget=PLOT_POINT_BUDGET):
-    t_arr = np.array(tlist)
-    y_arr = np.array(ylist)
-    n = len(t_arr)
+    n = len(tlist)
     if n <= budget:
         return tlist, ylist
     
-    num_bins = max(2, budget // 2)
-    t_splits = np.array_split(t_arr, num_bins)
-    y_splits = np.array_split(y_arr, num_bins)
+    t_arr = np.asarray(tlist, dtype=np.float64)
+    y_arr = np.asarray(ylist, dtype=np.float64)
+    target_bins = max(2, budget // 2)
+    bin_size = int(np.ceil(n / target_bins))
+    if bin_size < 2:
+        return tlist, ylist
+        
+    pad_len = (bin_size - (n % bin_size)) % bin_size
+    if pad_len > 0:
+        t_pad = np.pad(t_arr, (0, pad_len), mode='edge')
+        y_pad = np.pad(y_arr, (0, pad_len), mode='edge')
+    else:
+        t_pad = t_arr
+        y_pad = y_arr
+        
+    num_bins = len(t_pad) // bin_size
+    t_reshaped = t_pad.reshape(num_bins, bin_size)
+    y_reshaped = y_pad.reshape(num_bins, bin_size)
     
-    t_out = np.empty(num_bins * 2)
-    y_out = np.empty(num_bins * 2)
+    imin = np.argmin(y_reshaped, axis=1)
+    imax = np.argmax(y_reshaped, axis=1)
     
-    idx = 0
-    for t_s, y_s in zip(t_splits, y_splits):
-        if len(y_s) == 0:
-            continue
-        elif len(y_s) == 1:
-            t_out[idx] = t_s[0]
-            y_out[idx] = y_s[0]
-            idx += 1
-        else:
-            imin = np.argmin(y_s)
-            imax = np.argmax(y_s)
-            if imin < imax:
-                t_out[idx] = t_s[imin]
-                y_out[idx] = y_s[imin]
-                t_out[idx+1] = t_s[imax]
-                y_out[idx+1] = y_s[imax]
+    row_idx = np.arange(num_bins)
+    t_min = t_reshaped[row_idx, imin]
+    y_min = y_reshaped[row_idx, imin]
+    t_max = t_reshaped[row_idx, imax]
+    y_max = y_reshaped[row_idx, imax]
+    
+    first_min = imin < imax
+    t_out = np.empty(num_bins * 2, dtype=np.float64)
+    y_out = np.empty(num_bins * 2, dtype=np.float64)
+    
+    t_out[0::2] = np.where(first_min, t_min, t_max)
+    t_out[1::2] = np.where(first_min, t_max, t_min)
+    y_out[0::2] = np.where(first_min, y_min, y_max)
+    y_out[1::2] = np.where(first_min, y_max, y_min)
+    
+    # Strictly lock the boundary endpoints to the full data window
+    t_out[0] = t_arr[0]
+    y_out[0] = y_arr[0]
+    t_out[-1] = t_arr[-1]
+    y_out[-1] = y_arr[-1]
+    
+    return t_out.tolist(), y_out.tolist()
+
+def prepare_fft_plot_data(f_plot, m_plot, ax_peaks, max_points=16384):
+    if len(f_plot) == 0 or len(m_plot) == 0:
+        return [], []
+    f_arr = np.asarray(f_plot, dtype=np.float64)
+    m_arr = np.asarray(m_plot, dtype=np.float64)
+    
+    if len(f_arr) <= max_points:
+        f_out = f_arr.tolist()
+        m_out = m_arr.tolist()
+    else:
+        # Peak-preserving decimation: each chunk preserves its maximum magnitude
+        step = int(np.ceil(len(f_arr) / max_points))
+        num_chunks = len(f_arr) // step
+        usable = num_chunks * step
+        
+        m_reshaped = m_arr[:usable].reshape(num_chunks, step)
+        f_reshaped = f_arr[:usable].reshape(num_chunks, step)
+        
+        max_idx = np.argmax(m_reshaped, axis=1)
+        row_idx = np.arange(num_chunks)
+        
+        f_out = f_reshaped[row_idx, max_idx].tolist()
+        m_out = m_reshaped[row_idx, max_idx].tolist()
+        
+    # Inject all detected peak markers into the line series so the line is 100% continuous with the marker
+    if ax_peaks and len(f_out) > 0:
+        for p_f, p_m in ax_peaks:
+            if p_f < f_out[0] or p_f > f_out[-1]:
+                continue
+            idx = bisect.bisect_left(f_out, p_f)
+            if idx < len(f_out) and abs(f_out[idx] - p_f) < 1e-4:
+                m_out[idx] = max(m_out[idx], p_m)
             else:
-                t_out[idx] = t_s[imax]
-                y_out[idx] = y_s[imax]
-                t_out[idx+1] = t_s[imin]
-                y_out[idx+1] = y_s[imin]
-            idx += 2
-            
-    return t_out[:idx].tolist(), y_out[:idx].tolist()
+                f_out.insert(idx, p_f)
+                m_out.insert(idx, p_m)
+                
+    return f_out, m_out
 
 def pixel_to_axis(rel, amin, amax, log):
     if amin >= amax: return amin
@@ -1546,8 +1726,33 @@ def axis_to_pixel(val, amin, amax, log):
 # ===============================================
 # GUI SETUP
 # ===============================================
+if sys.platform == "win32":
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("wvm.vibration.streaming.monitor")
+    except Exception:
+        pass
+
 dpg.create_context()
-dpg.create_viewport(title="Wireless Vibration Monitor v0.9", width=1600, height=920, resizable=True)
+
+app_icon_ico = resource_path("vibration_streaming_logo.ico")
+app_icon_png = resource_path("vibration_streaming_logo.png")
+app_icon = app_icon_ico if (os.name == "nt" and os.path.exists(app_icon_ico)) else (app_icon_png if os.path.exists(app_icon_png) else "")
+
+try:
+    from version import __version__
+except Exception:
+    __version__ = "1.0"
+
+viewport_title = f"Wireless Vibration Monitor v{__version__}"
+
+dpg.create_viewport(
+    title=viewport_title,
+    width=1600,
+    height=920,
+    resizable=True,
+    small_icon=app_icon,
+    large_icon=app_icon,
+)
 
 font_regular_path = resource_path(os.path.join("fonts", "JetBrainsMono-Regular.ttf"))
 font_bold_path = resource_path(os.path.join("fonts", "JetBrainsMono-Bold.ttf"))
@@ -2071,15 +2276,33 @@ with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
 
             dpg.add_text("SIGNAL PARAMETERS", color=(100,200,255))
             dpg.bind_item_font(dpg.last_item(), font_bold)
+
+            # Sensor Range Scale
             with dpg.group(horizontal=True):
-                dpg.add_text("Axis:", color=(180,180,180))
+                dpg.add_text("Sensor Scale:", color=(180,180,180))
+                dpg.add_combo(["2","4","8","16"], default_value=CURRENT_FS,
+                            width=50, callback=fs_changed, tag="fs_combo")
+                dpg.add_text(default_value=f"±{CURRENT_FS}g ({FS_RANGES[CURRENT_FS]*1000:.4f} mg/LSB)", color=(162,222,255), tag="fs_txt")
+
+            dpg.add_spacer(height=3)
+
+            # Block 1: FFT Parameters (Multi-axis selection)
+            dpg.add_text("FFT Parameters (Multi-Axis)", color=(255, 180, 80))
+            dpg.bind_item_font(dpg.last_item(), font_bold)
+            with dpg.group(horizontal=True):
+                dpg.add_text("Visible Axes:", color=(180,180,180))
                 dpg.add_checkbox(label="X", default_value=True, tag="cfg_axis_x", callback=axis_changed)
                 dpg.add_checkbox(label="Y", default_value=True, tag="cfg_axis_y", callback=axis_changed)
                 dpg.add_checkbox(label="Z", default_value=True, tag="cfg_axis_z", callback=axis_changed)
-                dpg.add_spacer(width=10)
-                dpg.add_combo(["2","4","8","16"], default_value=CURRENT_FS, label="Scale",
-                            width=50, callback=fs_changed, tag="fs_combo")
-                dpg.add_text(default_value=f"±{CURRENT_FS}g ({FS_RANGES[CURRENT_FS]*1000:.4f} mg/LSB)", color=(162,222,255), tag="fs_txt")
+
+            dpg.add_spacer(height=3)
+
+            # Block 2: Time Domain Parameters (Single-axis toggle)
+            dpg.add_text("Time Domain Parameters (Single-Axis)", color=(100, 220, 255))
+            dpg.bind_item_font(dpg.last_item(), font_bold)
+            with dpg.group(horizontal=True):
+                dpg.add_text("Active Axis:", color=(180,180,180))
+                dpg.add_radio_button(["X", "Y", "Z"], default_value="Z", horizontal=True, tag="time_axis_radio", callback=time_axis_changed)
             
             dpg.add_spacer(height=2)
             dpg.add_separator()
@@ -2306,7 +2529,7 @@ with dpg.window(tag="main", label="IIS3DWB Analytics", no_scrollbar=True):
                     dpg.add_plot_legend()
                     dpg.add_plot_axis(dpg.mvXAxis, label="Time (s)", tag="time_x")
                     with dpg.plot_axis(dpg.mvYAxis, label="Acceleration (g pk)", tag="time_y"):
-                        dpg.add_line_series([], [], tag="line_signal", label="Signal")
+                        dpg.add_line_series([], [], tag="line_signal", label="Signal (Z)")
                         # Pre-created crosshair lines inside the plot
                         dpg.add_line_series([], [], tag="time_vline", parent="time_y")
                         dpg.add_line_series([], [], tag="time_hline", parent="time_y")
@@ -2335,8 +2558,15 @@ with dpg.window(label="Save Recording", modal=True, show=False, tag="recording_s
         dpg.add_button(label="Discard", width=145, callback=discard_recording_callback, tag="btn_discard_record")
 
 dpg.setup_dearpygui()
+if app_icon and os.path.exists(app_icon):
+    try:
+        dpg.set_viewport_small_icon(app_icon)
+        dpg.set_viewport_large_icon(app_icon)
+    except Exception:
+        pass
 dpg.show_viewport()
 dpg.set_primary_window("main", True)
+apply_windows_icon(viewport_title, app_icon)
 
 threading.Thread(target=udp_thread, daemon=True).start()
 threading.Thread(target=processing_thread, daemon=True).start()
@@ -2427,7 +2657,9 @@ with dpg.theme(tag="signal_white_theme"):
 
 # Bind crosshair themes
 try:
-    dpg.bind_item_theme("line_signal", "signal_white_theme")
+    init_axis = dpg.get_value("time_axis_radio") if dpg.does_item_exist("time_axis_radio") else "Z"
+    theme_map = {"X": "fft_x_theme", "Y": "fft_y_theme", "Z": "fft_z_theme"}
+    dpg.bind_item_theme("line_signal", theme_map.get(init_axis, "fft_z_theme"))
     dpg.bind_item_theme("fft_vline", "crosshair_theme")
     dpg.bind_item_theme("fft_hline", "crosshair_theme")
     dpg.bind_item_theme("time_vline", "crosshair_theme")
@@ -2498,12 +2730,17 @@ last_metrics_displayed = {}
 last_bands_displayed = []
 last_fft_invalid_status = False
 last_cal_auto_fetch = 0
+last_fft_plotted_version = -1
 
 test_mode = "--test" in sys.argv
 test_start_time = None
 test_stream_started = False
+icon_applied_once = False
 
 while dpg.is_dearpygui_running():
+    if not icon_applied_once:
+        icon_applied_once = True
+        apply_windows_icon(viewport_title, app_icon)
     now = time.time()
 
     if test_mode:
@@ -2556,10 +2793,10 @@ while dpg.is_dearpygui_running():
 
     if now - last_devices_update > 1.0:
         last_devices_update = now
-        # Prune devices that haven't sent status in 30 seconds
+        # Prune devices that haven't sent status in 60 seconds
         with discovered_lock:
             for name, info in list(discovered_devices.items()):
-                if now - info["last_seen"] > 30.0:
+                if now - info["last_seen"] > 60.0:
                     del discovered_devices[name]
             current_devices = sorted(list(discovered_devices.keys()))
         
@@ -2578,9 +2815,9 @@ while dpg.is_dearpygui_running():
             if val in ("-- mg", "--", ""):
                 request_calibration_values()
 
-    active_axes = [ax for ax in ["Z", "X", "Y"] if (dpg.does_item_exist(f"cfg_axis_{ax.lower()}") and dpg.get_value(f"cfg_axis_{ax.lower()}"))]
-    selected_axis = active_axes[0] if active_axes else "Z"
-    data_src = x_data if selected_axis == "X" else (y_data if selected_axis == "Y" else z_data)
+    active_axes = [ax for ax in ["X", "Y", "Z"] if (dpg.does_item_exist(f"cfg_axis_{ax.lower()}") and dpg.get_value(f"cfg_axis_{ax.lower()}"))]
+    time_selected_axis = dpg.get_value("time_axis_radio") if dpg.does_item_exist("time_axis_radio") else "Z"
+    data_src = x_data if time_selected_axis == "X" else (y_data if time_selected_axis == "Y" else z_data)
 
     if dpg.does_item_exist("lost_packets_txt"):
         dpg.set_value("lost_packets_txt", str(lost_packets_counter))
@@ -2628,17 +2865,19 @@ while dpg.is_dearpygui_running():
                 dpg.set_value("line_signal", [last_t_plot, last_d_plot])
 
                 t_end = last_t_plot[-1]
+                t_start = last_t_plot[0]
                 
-                # Continuous scrolling: pins latest data point to the right edge once buffer is full
-                t_start = max(0.0, t_end - view_window)
-                t_end_val = max(view_window, t_end)
-                dpg.set_axis_limits("time_x", t_start, t_end_val)
+                # Continuous scrolling: once buffer has filled view_window, lock x-axis directly to [t_start, t_end]
+                if t_end < view_window:
+                    dpg.set_axis_limits("time_x", 0.0, view_window)
+                else:
+                    dpg.set_axis_limits("time_x", t_start, t_end)
 
                 time_autoscale = dpg.get_value("time_autoscale")
                 if time_autoscale:
-                    # Autoscaling based on current window with padding & EMA smoothing to prevent flickering
-                    ymin_data = np.min(d_list)
-                    ymax_data = np.max(d_list)
+                    # Autoscaling based on downsampled plot points (instant & smooth)
+                    ymin_data = min(last_d_plot)
+                    ymax_data = max(last_d_plot)
                     y_range = ymax_data - ymin_data
                     if y_range < 0.01:
                         y_range = 0.01
@@ -2681,107 +2920,110 @@ while dpg.is_dearpygui_running():
                     fs_val = float(CURRENT_FS)
                     dpg.set_axis_limits("time_y", -fs_val - 1.0, fs_val + 1.0)
 
-    # FFT Update
-    with analysis_lock:
-        results_copy = {ax: (freqs.copy(), mags.copy(), peaks.copy()) for ax, (freqs, mags, peaks) in fft_results_dict.items()}
-        peaks = fft_peaks.copy()
-        metrics = signal_metrics.copy()
-        band_velocities_copy = band_velocities[:]
+    # FFT Update: Only run when analysis_thread produces a new FFT result!
+    if fft_calc_version != last_fft_plotted_version:
+        last_fft_plotted_version = fft_calc_version
+        with analysis_lock:
+            results_copy = {ax: (freqs.copy(), mags.copy(), peaks.copy()) for ax, (freqs, mags, peaks) in fft_results_dict.items()}
+            peaks = fft_peaks.copy()
+            metrics = signal_metrics.copy()
+            band_velocities_copy = band_velocities[:]
 
-    yscale_mode = dpg.get_value("fft_yscale_radio")
-    xscale_mode = dpg.get_value("fft_xscale_radio")
-    dpg.configure_item("fft_y", scale=dpg.mvPlotScale_Log10 if yscale_mode == "Log" else dpg.mvPlotScale_Linear)
-    dpg.configure_item("fft_x", scale=dpg.mvPlotScale_Log10 if xscale_mode == "Log" else dpg.mvPlotScale_Linear)
+        yscale_mode = dpg.get_value("fft_yscale_radio")
+        xscale_mode = dpg.get_value("fft_xscale_radio")
+        dpg.configure_item("fft_y", scale=dpg.mvPlotScale_Log10 if yscale_mode == "Log" else dpg.mvPlotScale_Linear)
+        dpg.configure_item("fft_x", scale=dpg.mvPlotScale_Log10 if xscale_mode == "Log" else dpg.mvPlotScale_Linear)
 
-    minf = fft_settings["min_freq"]
-    maxf = fft_settings["max_freq"]
-    zoom_active = fft_settings.get("zoom_fft", False)
+        minf = fft_settings["min_freq"]
+        maxf = fft_settings["max_freq"]
+        zoom_active = fft_settings.get("zoom_fft", False)
 
-    axis_tags = {"X": ("fft_line_x", "peak_markers_x", "cfg_axis_x"),
-                 "Y": ("fft_line_y", "peak_markers_y", "cfg_axis_y"),
-                 "Z": ("fft_line_z", "peak_markers_z", "cfg_axis_z")}
+        axis_tags = {"X": ("fft_line_x", "peak_markers_x", "cfg_axis_x"),
+                     "Y": ("fft_line_y", "peak_markers_y", "cfg_axis_y"),
+                     "Z": ("fft_line_z", "peak_markers_z", "cfg_axis_z")}
 
-    all_plotted_mags = []
-    all_plotted_freqs = []
-    last_plotted_curves = {}
+        all_plotted_mags = []
+        all_plotted_freqs = []
+        last_plotted_curves = {}
 
-    for ax, (line_tag, peak_tag, chk_tag) in axis_tags.items():
-        is_chk = dpg.get_value(chk_tag) if dpg.does_item_exist(chk_tag) else False
-        freqs, mags, ax_peaks = results_copy.get(ax, (np.array([]), np.array([]), []))
-        
-        if is_chk and freqs.size > 0:
-            if zoom_active:
-                f_plot = freqs
-                m_plot = mags
-            else:
-                mask = (freqs >= minf) & (freqs <= maxf)
-                f_plot = freqs[mask] if np.any(mask) else freqs
-                m_plot = mags[mask] if np.any(mask) else mags
-
-            dpg.set_value(line_tag, [f_plot.tolist() if hasattr(f_plot, 'tolist') else list(f_plot),
-                                     m_plot.tolist() if hasattr(m_plot, 'tolist') else list(m_plot)])
-            dpg.configure_item(line_tag, show=True)
+        for ax, (line_tag, peak_tag, chk_tag) in axis_tags.items():
+            is_chk = dpg.get_value(chk_tag) if dpg.does_item_exist(chk_tag) else False
+            freqs, mags, ax_peaks = results_copy.get(ax, (np.array([]), np.array([]), []))
             
-            last_plotted_curves[ax] = (f_plot, m_plot)
+            if is_chk and freqs.size > 0:
+                if zoom_active:
+                    f_plot = freqs
+                    m_plot = mags
+                else:
+                    mask = (freqs >= minf) & (freqs <= maxf)
+                    f_plot = freqs[mask] if np.any(mask) else freqs
+                    m_plot = mags[mask] if np.any(mask) else mags
 
-            if ax_peaks:
-                pf = [p[0] for p in ax_peaks if minf <= p[0] <= maxf]
-                pm = [p[1] for p in ax_peaks if minf <= p[0] <= maxf]
-                dpg.set_value(peak_tag, [pf, pm])
-                dpg.configure_item(peak_tag, show=True)
+                f_render, m_render = prepare_fft_plot_data(f_plot, m_plot, ax_peaks)
+
+                dpg.set_value(line_tag, [f_render, m_render])
+                dpg.configure_item(line_tag, show=True)
+                
+                last_plotted_curves[ax] = (f_plot, m_plot)
+
+                if ax_peaks:
+                    pf = [p[0] for p in ax_peaks if minf <= p[0] <= maxf]
+                    pm = [p[1] for p in ax_peaks if minf <= p[0] <= maxf]
+                    dpg.set_value(peak_tag, [pf, pm])
+                    dpg.configure_item(peak_tag, show=True)
+                else:
+                    dpg.set_value(peak_tag, [[], []])
+                    dpg.configure_item(peak_tag, show=False)
+
+                if len(m_plot) > 0:
+                    all_plotted_mags.append(m_plot)
+                    all_plotted_freqs.append(f_plot)
             else:
+                dpg.set_value(line_tag, [[], []])
+                dpg.configure_item(line_tag, show=False)
                 dpg.set_value(peak_tag, [[], []])
                 dpg.configure_item(peak_tag, show=False)
 
-            if len(m_plot) > 0:
-                all_plotted_mags.append(m_plot)
-                all_plotted_freqs.append(f_plot)
+        # Set X-axis limits
+        if all_plotted_freqs:
+            combined_freqs = np.concatenate(all_plotted_freqs)
+            xmin = max(1.0 if xscale_mode == "Log" else 0.0, np.min(combined_freqs))
+            xmax = max(xmin + 1.0, np.max(combined_freqs))
+            dpg.set_axis_limits("fft_x", xmin, xmax)
         else:
-            dpg.set_value(line_tag, [[], []])
-            dpg.configure_item(line_tag, show=False)
-            dpg.set_value(peak_tag, [[], []])
-            dpg.configure_item(peak_tag, show=False)
+            dpg.set_axis_limits("fft_x", max(1.0 if xscale_mode == "Log" else 0.0, float(minf)), float(maxf))
 
-    # Set X-axis limits
-    if all_plotted_freqs:
-        combined_freqs = np.concatenate(all_plotted_freqs)
-        xmin = max(1.0 if xscale_mode == "Log" else 0.0, np.min(combined_freqs))
-        xmax = max(xmin + 1.0, np.max(combined_freqs))
-        dpg.set_axis_limits("fft_x", xmin, xmax)
-    else:
-        dpg.set_axis_limits("fft_x", max(1.0 if xscale_mode == "Log" else 0.0, float(minf)), float(maxf))
-
-    # Set Y-axis limits
-    autoscale_y = dpg.get_value("fft_autoscale_y") if dpg.does_item_exist("fft_autoscale_y") else True
-    if autoscale_y:
-        if all_plotted_mags:
-            combined_mags = np.concatenate(all_plotted_mags)
-            valid = combined_mags[combined_mags > 0]
-            if len(valid):
-                if yscale_mode == "Log":
-                    ymin = max(1e-8, np.min(valid) * 0.5)
-                    ymax = np.max(combined_mags) * 2.0
+        # Set Y-axis limits
+        autoscale_y = dpg.get_value("fft_autoscale_y") if dpg.does_item_exist("fft_autoscale_y") else True
+        if autoscale_y:
+            if all_plotted_mags:
+                combined_mags = np.concatenate(all_plotted_mags)
+                valid = combined_mags[combined_mags > 0]
+                if len(valid):
+                    if yscale_mode == "Log":
+                        ymin = max(1e-8, np.min(valid) * 0.5)
+                        ymax = np.max(combined_mags) * 2.0
+                    else:
+                        ymin = 0.0
+                        ymax = np.max(combined_mags) * 1.2
                 else:
-                    ymin = 0.0
-                    ymax = np.max(combined_mags) * 1.2
+                    ymin = 1e-8 if yscale_mode == "Log" else 0.0
+                    ymax = 1.0
             else:
                 ymin = 1e-8 if yscale_mode == "Log" else 0.0
                 ymax = 1.0
         else:
-            ymin = 1e-8 if yscale_mode == "Log" else 0.0
-            ymax = 1.0
-    else:
-        try:
-            ymin = float(dpg.get_value("fft_ymin_input"))
-            ymax = float(dpg.get_value("fft_ymax_input"))
-            if yscale_mode == "Log" and ymin <= 0.0:
-                ymin = 1e-8
-            if ymin >= ymax:
-                ymax = ymin + 1e-3
-        except Exception:
-            ymin = 1e-8 if yscale_mode == "Log" else 0.0
-            ymax = 1.0
-    dpg.set_axis_limits("fft_y", ymin, ymax)
+            try:
+                ymin = float(dpg.get_value("fft_ymin_input"))
+                ymax = float(dpg.get_value("fft_ymax_input"))
+                if yscale_mode == "Log" and ymin <= 0.0:
+                    ymin = 1e-8
+                if ymin >= ymax:
+                    ymax = ymin + 1e-3
+            except Exception:
+                ymin = 1e-8 if yscale_mode == "Log" else 0.0
+                ymax = 1.0
+        dpg.set_axis_limits("fft_y", ymin, ymax)
 
     # Metrics update (throttled for high performance)
     if metrics != last_metrics_displayed:
@@ -2874,7 +3116,7 @@ while dpg.is_dearpygui_running():
                 dpg.set_value("time_intersection", [[sx], [sy]])
 
                 unit_txt = "g pk"
-                value_text = f"t: {sx:.3f} s\na: {sy:.4f} {unit_txt} ({selected_axis})"
+                value_text = f"t: {sx:.3f} s\na: {sy:.4f} {unit_txt} ({time_selected_axis})"
 
                 if dpg.does_item_exist(time_annotation_tag):
                     dpg.delete_item(time_annotation_tag)
@@ -2987,6 +3229,7 @@ while dpg.is_dearpygui_running():
         pass
 
     dpg.render_dearpygui_frame()
+    time.sleep(0.002)
 
 # Ensure the mouse cursor is restored when exiting the application
 try:

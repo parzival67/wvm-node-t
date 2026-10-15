@@ -9,6 +9,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <string.h>
+#include "lwip/inet.h"
 
 static const char *TAG = "WIFI_MGR";
 static volatile bool wifi_connected = false;
@@ -27,6 +28,28 @@ static void event_handler(void *arg, esp_event_base_t event_base,
         wifi_connected = true;
         gpio_set_level(LED_BUILTIN, 0); // Turn LED on (inverted logic)
         ESP_LOGI(TAG, "CONNECTED! IP: " IPSTR, IP2STR(&event->ip_info.ip));
+
+        // Subnet sanity check: if saved broker IP is on an unreachable subnet, auto-switch to Gateway IP
+        uint32_t sta_subnet = event->ip_info.ip.addr & event->ip_info.netmask.addr;
+        char broker_host[64] = {0};
+        const char *p = strstr(g_device_config.mqtt_broker_url, "://");
+        if (p) p += 3; else p = g_device_config.mqtt_broker_url;
+        const char *c = strchr(p, ':');
+        if (c) {
+            size_t hlen = c - p;
+            if (hlen < sizeof(broker_host)) strncpy(broker_host, p, hlen);
+        } else {
+            strncpy(broker_host, p, sizeof(broker_host) - 1);
+        }
+        uint32_t broker_ip = inet_addr(broker_host);
+        if (broker_ip != INADDR_NONE && (broker_ip & event->ip_info.netmask.addr) != sta_subnet) {
+            char gw_str[32];
+            esp_ip4addr_ntoa(&event->ip_info.gw, gw_str, sizeof(gw_str));
+            ESP_LOGW(TAG, "Broker %s is outside subnet! Updating broker & UDP target to gateway: %s", broker_host, gw_str);
+            snprintf(g_device_config.mqtt_broker_url, sizeof(g_device_config.mqtt_broker_url), "mqtt://%s:1883", gw_str);
+            strncpy(g_device_config.udp_target_ip, gw_str, sizeof(g_device_config.udp_target_ip) - 1);
+            nvs_config_save(&g_device_config);
+        }
     }
 }
 
@@ -149,11 +172,14 @@ void wifi_manager_init(void) {
         ESP_LOGI(TAG, "Configured dynamic DHCP IP");
     }
 
+    // High-performance 802.11b/g/n mode (must be called before esp_wifi_start)
+    esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
+
     ESP_ERROR_CHECK(esp_wifi_start());
     ESP_ERROR_CHECK(esp_wifi_connect());
 
-    // Max TX power
-    ESP_ERROR_CHECK(esp_wifi_set_max_tx_power(84)); // 21 dBm
+    // Linear max TX power (80 = 20.0 dBm) to prevent PA saturation / RF clipping
+    esp_wifi_set_max_tx_power(80);
 
     xTaskCreate(wifi_reconnect_task, "WiFiRecon", 4096, NULL, 1, NULL);
 }

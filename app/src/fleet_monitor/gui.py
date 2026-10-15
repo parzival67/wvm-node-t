@@ -2,8 +2,16 @@ import os
 import sys
 import time
 import threading
-# pyrefly: ignore [missing-import]
 import dearpygui.dearpygui as dpg
+
+try:
+    from fleet_monitor.version import __version__
+except Exception:
+    try:
+        from version import __version__
+    except Exception:
+        __version__ = "1.0"
+
 
 DEFAULT_BROKER      = "127.0.0.1"
 DEFAULT_PORT        = 1883
@@ -15,6 +23,9 @@ _known_devices = set()   # Last rendered device set for dirty-check
 _known_devices_ota = set()
 _known_devices_config = set()
 _table_lock = threading.Lock()
+_icon_applied = False
+_cached_viewport_title = ""
+_cached_app_icon = ""
 
 
 # ------------------------------------------------------------------ #
@@ -22,21 +33,66 @@ _table_lock = threading.Lock()
 # ------------------------------------------------------------------ #
 
 def _resource_path(relative_path):
+    if hasattr(sys, "_MEIPASS"):
+        p = os.path.join(sys._MEIPASS, relative_path)
+        if os.path.exists(p):
+            return p
+    if getattr(sys, 'frozen', False):
+        exe_dir = os.path.dirname(sys.executable)
+        for sub in ['', '_internal', 'assets']:
+            p = os.path.join(exe_dir, sub, relative_path)
+            if os.path.exists(p):
+                return p
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.path.abspath(os.path.join(base_dir, "..", "..", "assets", relative_path)),
+        os.path.abspath(os.path.join(base_dir, "..", "assets", relative_path)),
+        os.path.abspath(os.path.join(base_dir, "..", relative_path)),
+        os.path.abspath(os.path.join(base_dir, relative_path)),
+        os.path.abspath(os.path.join(os.path.abspath("."), "assets", relative_path)),
+        os.path.abspath(os.path.join(os.path.abspath("."), relative_path)),
+    ]
+    for c in candidates:
+        if os.path.exists(c):
+            return c
+    return relative_path
+
+def apply_windows_icon(title, ico_path):
+    if os.name != "nt" or not ico_path or not os.path.exists(ico_path):
+        return False
     try:
-        base = sys._MEIPASS
-        return os.path.join(base, relative_path)
-    except AttributeError:
-        # Development mode path:
-        # If we are in app/src/fleet_monitor/gui.py, assets are in ../../assets
-        base_dir = os.path.dirname(os.path.abspath(__file__))
-        path_in_assets = os.path.abspath(os.path.join(base_dir, "..", "..", "assets", relative_path))
-        if os.path.exists(path_in_assets):
-            return path_in_assets
-        # Fallback to the original sibling "../" directory
-        path_sibling = os.path.abspath(os.path.join(base_dir, "..", relative_path))
-        if os.path.exists(path_sibling):
-            return path_sibling
-        return os.path.join(base_dir, relative_path)
+        import ctypes
+        WM_SETICON = 0x0080
+        ICON_SMALL = 0
+        ICON_BIG = 1
+        IMAGE_ICON = 1
+        LR_LOADFROMFILE = 0x00000010
+        GCLP_HICON = -14
+        GCLP_HICONSM = -34
+
+        hwnd = ctypes.windll.user32.FindWindowW(None, title)
+        if not hwnd:
+            hwnd = ctypes.windll.user32.GetActiveWindow()
+        if hwnd:
+            abs_ico = os.path.abspath(ico_path)
+            h_big = ctypes.windll.user32.LoadImageW(None, abs_ico, IMAGE_ICON, 32, 32, LR_LOADFROMFILE)
+            h_sm = ctypes.windll.user32.LoadImageW(None, abs_ico, IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
+            if h_big:
+                ctypes.windll.user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, h_big)
+                try:
+                    ctypes.windll.user32.SetClassLongPtrW(hwnd, GCLP_HICON, h_big)
+                except Exception:
+                    ctypes.windll.user32.SetClassLongW(hwnd, GCLP_HICON, h_big)
+            if h_sm:
+                ctypes.windll.user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, h_sm)
+                try:
+                    ctypes.windll.user32.SetClassLongPtrW(hwnd, GCLP_HICONSM, h_sm)
+                except Exception:
+                    ctypes.windll.user32.SetClassLongW(hwnd, GCLP_HICONSM, h_sm)
+            return True
+    except Exception as e:
+        print(f"[ICON] Warning: Failed to apply Win32 window icon: {e}")
+    return False
 
 
 # ------------------------------------------------------------------ #
@@ -588,7 +644,10 @@ def _remove_device_row(name):
 # ------------------------------------------------------------------ #
 
 def update_ui(service):
-    global _known_devices, _known_devices_ota, _known_devices_config
+    global _known_devices, _known_devices_ota, _known_devices_config, _icon_applied
+    if not _icon_applied and _cached_viewport_title and _cached_app_icon:
+        _icon_applied = True
+        apply_windows_icon(_cached_viewport_title, _cached_app_icon)
 
     # 1 — MQTT status badge
     if service.mqtt_connected:
@@ -827,10 +886,28 @@ def build_gui(service):
     if not default_json:
         default_json = f'{{\n  "ssid": "WINSDC-20",\n  "pass": "#1A2B3C4D#",\n  "broker": "mqtt://{local_ip}:1883",\n  "udp_ip": "{local_ip}",\n  "udp_port": 12345,\n  "meas_int": 60,\n  "str_dur": 10,\n  "idle_to": 30\n}}'
 
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("wvm.fleet.monitor.controller")
+        except Exception:
+            pass
+
     dpg.create_context()
+    app_icon_ico = _resource_path("fleet_monitoring_logo.ico")
+    app_icon_png = _resource_path("fleet_monitoring_logo.png")
+    app_icon = app_icon_ico if (os.name == "nt" and os.path.exists(app_icon_ico)) else (app_icon_png if os.path.exists(app_icon_png) else "")
+
+    viewport_title = f"WVM Multi-Device Fleet Manager v{__version__}"
+    global _cached_viewport_title, _cached_app_icon
+    _cached_viewport_title = viewport_title
+    _cached_app_icon = app_icon
+
     dpg.create_viewport(
-        title="WVM Multi-Device Fleet Manager",
+        title=viewport_title,
         width=1280, height=720, resizable=True,
+        small_icon=app_icon,
+        large_icon=app_icon,
     )
 
     # Fonts
@@ -944,7 +1021,7 @@ def build_gui(service):
             dpg.add_button(label="Cancel", callback=lambda: dpg.configure_item("config_confirm_popup", show=False), width=80)
 
     # ---- Layout ----
-    with dpg.window(tag="main", label="WVM Fleet Controller", no_scrollbar=True, show=True):
+    with dpg.window(tag="main", label=f"WVM Fleet Controller v{__version__}", no_scrollbar=True, show=True):
 
         # TOP BAR — connection controls
         with dpg.child_window(height=68, border=False):
@@ -1129,7 +1206,14 @@ def build_gui(service):
 
     dpg.set_primary_window("main", True)
     dpg.setup_dearpygui()
+    if app_icon and os.path.exists(app_icon):
+        try:
+            dpg.set_viewport_small_icon(app_icon)
+            dpg.set_viewport_large_icon(app_icon)
+        except Exception:
+            pass
     dpg.show_viewport()
+    apply_windows_icon(viewport_title, app_icon)
     
     # Auto-connect if a saved configuration is loaded
     if loaded_config:

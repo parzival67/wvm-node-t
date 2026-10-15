@@ -41,6 +41,8 @@ uint32_t acquisition_get_overrun_count(void);
 uint64_t acquisition_get_last_activity_us(void);
 uint16_t acquisition_get_active_port(void);
 void acquisition_get_calibration_offsets(float *x_mg, float *y_mg, float *z_mg, bool *active);
+void acquisition_get_debug_stats(uint32_t *tx_cnt, uint32_t *samples_cnt, uint16_t *q_len, uint16_t *last_level, int *last_errno, int32_t *status_ret);
+void acquisition_get_reg_dump(uint8_t *ctrl1, uint8_t *fctrl3, uint8_t *fctrl4, uint8_t *stat, uint16_t *fstat);
 
 #endif // ACQUISITION_H
 

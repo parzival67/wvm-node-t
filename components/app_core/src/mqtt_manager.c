@@ -76,10 +76,22 @@ void mqtt_manager_publish_status(const char *state, int rssi) {
   bool cal_active = false;
   acquisition_get_calibration_offsets(&cal_x, &cal_y, &cal_z, &cal_active);
 
-  char json_payload[256];
+  uint32_t pkts = 0, samples = 0;
+  uint16_t q_len = 0, last_lvl = 0;
+  int last_err = 0;
+  int32_t s_ret = 0;
+  acquisition_get_debug_stats(&pkts, &samples, &q_len, &last_lvl, &last_err, &s_ret);
+
+  uint8_t c1 = 0, fc3 = 0, fc4 = 0, st = 0;
+  uint16_t fstat = 0;
+  acquisition_get_reg_dump(&c1, &fc3, &fc4, &st, &fstat);
+
+  char json_payload[384];
   snprintf(json_payload, sizeof(json_payload),
-           "{\"state\":\"%s\",\"rssi\":%d,\"ip\":\"%s\",\"port\":%d,\"cal_x\":%.2f,\"cal_y\":%.2f,\"cal_z\":%.2f,\"cal_active\":%s}",
-           state, rssi, ip_str, port, cal_x, cal_y, cal_z, cal_active ? "true" : "false");
+           "{\"state\":\"%s\",\"rssi\":%d,\"ip\":\"%s\",\"port\":%d,\"cal_x\":%.2f,\"cal_y\":%.2f,\"cal_z\":%.2f,\"cal_active\":%s,\"pkts\":%lu,\"samples\":%lu,\"q\":%u,\"lvl\":%u,\"err\":%d,\"s_ret\":%ld,\"c1\":%u,\"fc3\":%u,\"fc4\":%u,\"st\":%u,\"fstat\":%u,\"rst\":%d}",
+           state, rssi, ip_str, port, cal_x, cal_y, cal_z, cal_active ? "true" : "false",
+           (unsigned long)pkts, (unsigned long)samples, (unsigned)q_len, (unsigned)last_lvl, last_err, (long)s_ret,
+           (unsigned)c1, (unsigned)fc3, (unsigned)fc4, (unsigned)st, (unsigned)fstat, (int)esp_reset_reason());
   esp_mqtt_client_publish(mqtt_client, topic_status, json_payload, 0, 1, 0);
   ESP_LOGD(TAG, "Published status: %s", json_payload);
 }
@@ -106,7 +118,8 @@ static void mqtt_status_task(void *pvParameters) {
       int rssi = wifi_manager_get_rssi();
       mqtt_manager_publish_status(state, rssi);
     }
-    vTaskDelay(pdMS_TO_TICKS(15000));
+    const char *st = device_manager_get_state_string();
+    vTaskDelay(pdMS_TO_TICKS(strcmp(st, "STREAMING") == 0 ? 1000 : 15000));
   }
 }
 

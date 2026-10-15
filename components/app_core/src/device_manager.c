@@ -14,13 +14,13 @@ static volatile device_state_t current_state = DEVICE_STATE_IDLE;
 
 static void power_management_init(void) {
     esp_pm_config_t pm_config = {
-        .max_freq_mhz = CPU_FREQ_MHZ_MAX,
-        .min_freq_mhz = CPU_FREQ_MHZ_MIN,
-        .light_sleep_enable = true,
+        .max_freq_mhz = 240,
+        .min_freq_mhz = 240, // Full 240 MHz processing capacity locked (no frequency throttling or clock jitter)
+        .light_sleep_enable = false,
     };
     esp_err_t err = esp_pm_configure(&pm_config);
     if (err == ESP_OK) {
-        ESP_LOGI(TAG, "Auto light sleep configured (CPU: %d-%d MHz)", CPU_FREQ_MHZ_MIN, CPU_FREQ_MHZ_MAX);
+        ESP_LOGI(TAG, "Full capacity CPU configured (240 MHz locked, light sleep disabled)");
     } else {
         ESP_LOGW(TAG, "Could not configure PM (err=%d)", err);
     }

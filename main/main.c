@@ -9,6 +9,7 @@
 #include "scheduler.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "esp_ota_ops.h"
 #include <string.h>
 
 static const char *TAG = "MAIN";
@@ -27,14 +28,19 @@ void app_main(void) {
     // 2. Load system configurations
     nvs_config_load();
 
-    // Migration logic: update broker IP and UDP target IP to 192.168.68.51 if it still references the old IP range
-    if (strstr(g_device_config.mqtt_broker_url, "192.168.137.1") != NULL ||
-        strstr(g_device_config.udp_target_ip, "192.168.137.1") != NULL) {
-        ESP_LOGI(TAG, "Migrating network configuration to 192.168.68.51...");
-        strncpy(g_device_config.mqtt_broker_url, "mqtt://192.168.68.51:1883", sizeof(g_device_config.mqtt_broker_url) - 1);
-        strncpy(g_device_config.udp_target_ip, "192.168.68.51", sizeof(g_device_config.udp_target_ip) - 1);
+    // Reset stale 192.168.68.x broker config in NVS if present
+    if (strstr(g_device_config.mqtt_broker_url, "192.168.68.") != NULL ||
+        strstr(g_device_config.udp_target_ip, "192.168.68.") != NULL) {
+        ESP_LOGI(TAG, "Migrating network configuration to 192.168.137.1...");
+        strncpy(g_device_config.mqtt_broker_url, "mqtt://192.168.137.1:1883", sizeof(g_device_config.mqtt_broker_url) - 1);
+        strncpy(g_device_config.udp_target_ip, "192.168.137.1", sizeof(g_device_config.udp_target_ip) - 1);
         nvs_config_save(&g_device_config);
     }
+    // Continuous streaming without premature idle timeout
+    g_device_config.idle_timeout_sec = 0;
+
+    // Cancel rollback immediately upon valid boot
+    esp_ota_mark_app_valid_cancel_rollback();
 
     // 3. Initialize WiFi Manager
     wifi_manager_init();

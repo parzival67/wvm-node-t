@@ -8,12 +8,18 @@
 ; INSTALLER CONFIGURATION
 ; ===============================================
 
+!ifndef VERSION
+  !define VERSION "1.0"
+!endif
+
 Name "WVM Fleet Monitor"
-OutFile "..\..\WVM_FleetMonitor_Installer_v0.9.exe"
+OutFile "..\..\WVM_FleetMonitor_Installer_v${VERSION}.exe"
 InstallDir "$PROGRAMFILES\WVM_FleetMonitor"
 RequestExecutionLevel admin
 
 ; MUI Settings
+!define MUI_ICON "..\..\assets\fleet_monitoring_logo.ico"
+!define MUI_UNICON "..\..\assets\fleet_monitoring_logo.ico"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
@@ -33,11 +39,11 @@ Section "Install Application"
     
     ; Create Start Menu shortcuts
     CreateDirectory "$SMPROGRAMS\WVM Fleet Monitor"
-    CreateShortCut "$SMPROGRAMS\WVM Fleet Monitor\WVM Fleet Monitor.lnk" "$INSTDIR\WVM_FleetMonitor.exe"
+    CreateShortCut "$SMPROGRAMS\WVM Fleet Monitor\WVM Fleet Monitor.lnk" "$INSTDIR\WVM_FleetMonitor.exe" "" "$INSTDIR\_internal\fleet_monitoring_logo.ico" 0
     CreateShortCut "$SMPROGRAMS\WVM Fleet Monitor\Uninstall.lnk" "$INSTDIR\Uninstall.exe"
     
     ; Create Desktop shortcut
-    CreateShortCut "$DESKTOP\WVM Fleet Monitor.lnk" "$INSTDIR\WVM_FleetMonitor.exe"
+    CreateShortCut "$DESKTOP\WVM Fleet Monitor.lnk" "$INSTDIR\WVM_FleetMonitor.exe" "" "$INSTDIR\_internal\fleet_monitoring_logo.ico" 0
     
     ; Create uninstaller
     WriteUninstaller "$INSTDIR\Uninstall.exe"
@@ -45,7 +51,7 @@ Section "Install Application"
     ; Registry entries (for Add/Remove Programs)
     WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\WVM_FleetMonitor" "DisplayName" "WVM Fleet Monitor"
     WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\WVM_FleetMonitor" "UninstallString" "$INSTDIR\Uninstall.exe"
-    WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\WVM_FleetMonitor" "DisplayVersion" "1.0"
+    WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\WVM_FleetMonitor" "DisplayVersion" "${VERSION}"
     WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\WVM_FleetMonitor" "Publisher" "Vibration Monitoring"
 SectionEnd
 

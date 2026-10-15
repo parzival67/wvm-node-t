@@ -10,6 +10,8 @@ a = Analysis(
     binaries=[],
     datas=[
         ('../../assets/fonts', 'fonts'),
+        ('../../assets/fleet_monitoring_logo.ico', '.'),
+        ('../../assets/fleet_monitoring_logo.png', '.'),
     ],
     hiddenimports=[
         'dearpygui',
@@ -52,7 +54,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon='../../assets/icon.ico',
+    icon='../../assets/fleet_monitoring_logo.ico',
 )
 
 coll = COLLECT(

@@ -16,13 +16,13 @@
 // ===============================================
 // TRANSPORT/STREAMING CONFIGURATION
 // ===============================================
-#define DEFAULT_UDP_TARGET_IP "172.18.100.29"
+#define DEFAULT_UDP_TARGET_IP "192.168.137.1"
 #define DEFAULT_UDP_PORT 12345
 
 // ===============================================
 // MQTT CONFIGURATION
 // ===============================================
-#define DEFAULT_MQTT_BROKER_URL "mqtt://172.18.100.29:1883"
+#define DEFAULT_MQTT_BROKER_URL "mqtt://192.168.137.1:1883"
 #define DEFAULT_PASSKEY "SMPM"
 #define DEFAULT_MQTT_USER "wvm_device"
 #define DEFAULT_MQTT_PASS "SMPM"
