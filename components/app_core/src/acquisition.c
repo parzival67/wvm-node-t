@@ -496,14 +496,14 @@ void sensor_task(void *pvParameters) {
 
           if (accum_count >= SAMPLES_PER_PACKET) {
             fifo_packet_t *pkt = &pkt_buf[pkt_idx];
-            pkt->seq = packet_seq;
+            pkt->seq = packet_seq++;
             memcpy(pkt->data, accum_buf, sizeof(pkt->data));
             pkt->full_scale_g = (uint16_t)fs_to_int(g_full_scale);
             pkt->timestamp_us = t2;
             pkt->axis = 'A'; // 'A' = All 3 axes
 
-            if (fifo_queue && xQueueSend(fifo_queue, pkt, pdMS_TO_TICKS(20)) == pdPASS) {
-              packet_seq++;
+            if (fifo_queue && xQueueSend(fifo_queue, pkt, pdMS_TO_TICKS(20)) != pdPASS) {
+              ESP_LOGW(TAG, "fifo_queue full, dropped pkt seq=%lu", (unsigned long)pkt->seq);
             }
             pkt_idx ^= 1;
             accum_count = 0;
@@ -532,12 +532,24 @@ void transmission_task(void *pvParameters) {
         continue;
       }
 
-      int ret = sendto(udp_sock, &pkt, sizeof(pkt), 0,
-                       (struct sockaddr *)&g_udp_dest, sizeof(g_udp_dest));
-      if (ret >= 0) {
-        g_debug_pkts_sent++;
-      } else {
+      int ret = -1;
+      int retries = 0;
+      while (streaming_enabled && wifi_manager_is_connected() && udp_sock >= 0) {
+        ret = sendto(udp_sock, &pkt, sizeof(pkt), 0,
+                     (struct sockaddr *)&g_udp_dest, sizeof(g_udp_dest));
+        if (ret >= 0) {
+          g_debug_pkts_sent++;
+          break;
+        }
+
         g_debug_sendto_err = errno;
+        retries++;
+        if (retries > 50) {
+          ESP_LOGW(TAG, "sendto buffer congested (errno=%d), dropping pkt seq=%lu", errno, (unsigned long)pkt.seq);
+          break;
+        }
+        // Yield 1 ms to allow Wi-Fi MAC layer and TCP/IP stack to flush TX ring buffers
+        vTaskDelay(pdMS_TO_TICKS(1));
       }
     }
   }

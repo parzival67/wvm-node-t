@@ -46,8 +46,8 @@ void device_manager_init(void) {
     // Enable CPU PM
     power_management_init();
     
-    // Enable WiFi power save by default in IDLE state
-    wifi_manager_set_power_save(true);
+    // Keep WiFi active without modem-sleep to prevent mobile hotspot inactivity dropouts
+    wifi_manager_set_power_save(false);
     
     xTaskCreate(idle_monitor_task, "IdleMon", 4096, NULL, 2, NULL);
     ESP_LOGI(TAG, "Device manager initialized in IDLE state");
@@ -82,8 +82,8 @@ void device_manager_stop_streaming(void) {
     acquisition_stop_streaming();
     current_state = DEVICE_STATE_IDLE;
     
-    // Re-enable WiFi power save to save power during IDLE
-    wifi_manager_set_power_save(true);
+    // Keep WiFi power save disabled for reliable hotspot responsiveness
+    wifi_manager_set_power_save(false);
     
     ESP_LOGI(TAG, "State transitioned to IDLE");
 }

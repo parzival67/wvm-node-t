@@ -125,7 +125,7 @@ static void mqtt_status_task(void *pvParameters) {
 
 #include "lwip/sockets.h"
 
-static void mqtt_manager_update_broker(const char *new_ip) {
+void mqtt_manager_update_broker(const char *new_ip) {
   if (new_ip == NULL || strlen(new_ip) >= 46) {
     ESP_LOGE(TAG, "Invalid broker IP/host length");
     return;
@@ -147,6 +147,10 @@ static void mqtt_manager_update_broker(const char *new_ip) {
   }
 
   if (strcmp(current_ip, new_ip) == 0) {
+    if (!mqtt_connected && mqtt_client != NULL) {
+      ESP_LOGI(TAG, "Broker IP unchanged (%s) but MQTT disconnected. Reconnecting...", new_ip);
+      esp_mqtt_client_reconnect(mqtt_client);
+    }
     return;
   }
 
@@ -178,6 +182,13 @@ static void mqtt_manager_update_broker(const char *new_ip) {
   esp_mqtt_client_register_event(mqtt_client, ESP_EVENT_ANY_ID,
                                  mqtt_event_handler, NULL);
   esp_mqtt_client_start(mqtt_client);
+}
+
+void mqtt_manager_on_ip_acquired(void) {
+  if (mqtt_client != NULL && !mqtt_connected) {
+    ESP_LOGI(TAG, "IP acquired. Triggering MQTT reconnect to %s...", g_device_config.mqtt_broker_url);
+    esp_mqtt_client_reconnect(mqtt_client);
+  }
 }
 
 #include "esp_netif.h"

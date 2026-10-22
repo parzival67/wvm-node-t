@@ -1,4 +1,5 @@
 #include "wifi_manager.h"
+#include "mqtt_manager.h"
 #include "nvs_config.h"
 #include "config_defaults.h"
 #include "esp_wifi.h"
@@ -15,19 +16,48 @@ static const char *TAG = "WIFI_MGR";
 static volatile bool wifi_connected = false;
 static esp_netif_t *sta_netif = NULL;
 
+static int s_retry_num = 0;
+
 static void event_handler(void *arg, esp_event_base_t event_base,
                           int32_t event_id, void *event_data) {
-    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
+    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
+        ESP_LOGI(TAG, "WiFi station started, connecting to AP...");
+        esp_wifi_connect();
+    } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         wifi_event_sta_disconnected_t *evt = (wifi_event_sta_disconnected_t *)event_data;
         wifi_connected = false;
         gpio_set_level(LED_BUILTIN, 1); // Turn LED off (inverted logic)
-        ESP_LOGW(TAG, "Disconnected (Reason: %d) — reconnecting immediately...", evt->reason);
-        esp_wifi_connect();
+        s_retry_num++;
+        ESP_LOGW(TAG, "Disconnected (Reason: %d, retry count: %d)", evt->reason, s_retry_num);
+
+        if (s_retry_num % 5 == 0) {
+            static int profile_idx = 0;
+            profile_idx = (profile_idx + 1) % 2;
+            wifi_config_t wifi_config;
+            memset(&wifi_config, 0, sizeof(wifi_config));
+            wifi_config.sta.threshold.authmode = WIFI_AUTH_OPEN;
+            wifi_config.sta.pmf_cfg.capable = true;
+
+            if (profile_idx == 0) {
+                strncpy((char *)wifi_config.sta.ssid, g_device_config.wifi_ssid, sizeof(wifi_config.sta.ssid) - 1);
+                strncpy((char *)wifi_config.sta.password, g_device_config.wifi_pass, sizeof(wifi_config.sta.password) - 1);
+                ESP_LOGW(TAG, "Switching to profile 1 (NVS): '%s'", (char *)wifi_config.sta.ssid);
+            } else {
+                strncpy((char *)wifi_config.sta.ssid, DEFAULT_WIFI_SSID, sizeof(wifi_config.sta.ssid) - 1);
+                strncpy((char *)wifi_config.sta.password, DEFAULT_WIFI_PASSWORD, sizeof(wifi_config.sta.password) - 1);
+                ESP_LOGW(TAG, "Switching to profile 2 (Defaults): '%s'", (char *)wifi_config.sta.ssid);
+            }
+            esp_wifi_set_config(WIFI_IF_STA, &wifi_config);
+        }
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
         wifi_connected = true;
+        s_retry_num = 0;
         gpio_set_level(LED_BUILTIN, 0); // Turn LED on (inverted logic)
         ESP_LOGI(TAG, "CONNECTED! IP: " IPSTR, IP2STR(&event->ip_info.ip));
+
+        char gw_str[32] = {0};
+        esp_ip4addr_ntoa(&event->ip_info.gw, gw_str, sizeof(gw_str));
 
         // Subnet sanity check: if saved broker IP is on an unreachable subnet, auto-switch to Gateway IP
         uint32_t sta_subnet = event->ip_info.ip.addr & event->ip_info.netmask.addr;
@@ -43,65 +73,34 @@ static void event_handler(void *arg, esp_event_base_t event_base,
         }
         uint32_t broker_ip = inet_addr(broker_host);
         if (broker_ip != INADDR_NONE && (broker_ip & event->ip_info.netmask.addr) != sta_subnet) {
-            char gw_str[32];
-            esp_ip4addr_ntoa(&event->ip_info.gw, gw_str, sizeof(gw_str));
             ESP_LOGW(TAG, "Broker %s is outside subnet! Updating broker & UDP target to gateway: %s", broker_host, gw_str);
-            snprintf(g_device_config.mqtt_broker_url, sizeof(g_device_config.mqtt_broker_url), "mqtt://%s:1883", gw_str);
             strncpy(g_device_config.udp_target_ip, gw_str, sizeof(g_device_config.udp_target_ip) - 1);
             nvs_config_save(&g_device_config);
+            mqtt_manager_update_broker(gw_str);
+        } else {
+            mqtt_manager_on_ip_acquired();
         }
     }
 }
 
 static void wifi_reconnect_task(void *pvParameters) {
-    int attempts = 0;
-    int profile_idx = 0; // 0 = NVS, 1 = Config defaults
-
     while (1) {
         if (!wifi_connected) {
-            // Blink LED 5 times (total 5s delay) to slow down reconnection attempts
-            for (int i = 0; i < 5; i++) {
-                gpio_set_level(LED_BUILTIN, 0);
-                vTaskDelay(pdMS_TO_TICKS(500));
-                gpio_set_level(LED_BUILTIN, 1);
-                vTaskDelay(pdMS_TO_TICKS(500));
-            }
+            // Blink LED while searching / connecting
+            gpio_set_level(LED_BUILTIN, 0);
+            vTaskDelay(pdMS_TO_TICKS(400));
+            gpio_set_level(LED_BUILTIN, 1);
+            vTaskDelay(pdMS_TO_TICKS(400));
 
+            // Clean reconnection attempt without blocking system event loop
             if (!wifi_connected) {
-                attempts++;
-                if (attempts >= 3) {
-                    attempts = 0;
-                    profile_idx = (profile_idx + 1) % 2;
-                    
-                    wifi_config_t wifi_config;
-                    memset(&wifi_config, 0, sizeof(wifi_config));
-                    wifi_config.sta.threshold.authmode = WIFI_AUTH_OPEN;
-                    wifi_config.sta.pmf_cfg.capable = true;
-                    
-                    if (profile_idx == 0) {
-                        strncpy((char *)wifi_config.sta.ssid, g_device_config.wifi_ssid, sizeof(wifi_config.sta.ssid) - 1);
-                        strncpy((char *)wifi_config.sta.password, g_device_config.wifi_pass, sizeof(wifi_config.sta.password) - 1);
-                        ESP_LOGW(TAG, "Reconnection failed. Switching to profile 1 (NVS): '%s'", (char *)wifi_config.sta.ssid);
-                    } else {
-                        strncpy((char *)wifi_config.sta.ssid, DEFAULT_WIFI_SSID, sizeof(wifi_config.sta.ssid) - 1);
-                        strncpy((char *)wifi_config.sta.password, DEFAULT_WIFI_PASSWORD, sizeof(wifi_config.sta.password) - 1);
-                        ESP_LOGW(TAG, "Reconnection failed. Switching to profile 2 (Defaults): '%s'", (char *)wifi_config.sta.ssid);
-                    }
-                    
-                    esp_wifi_disconnect();
-                    esp_wifi_set_config(WIFI_IF_STA, &wifi_config);
-                }
-                
-                ESP_LOGI(TAG, "Attempting reconnect...");
                 esp_wifi_connect();
+                vTaskDelay(pdMS_TO_TICKS(1200));
             }
         } else {
-            // Reset state when connected
-            attempts = 0;
-            profile_idx = 0;
-            // Solid ON when connected, yielding to save CPU
+            // Solid ON when connected, yielding CPU
             gpio_set_level(LED_BUILTIN, 0);
-            vTaskDelay(pdMS_TO_TICKS(5000));
+            vTaskDelay(pdMS_TO_TICKS(2000));
         }
     }
 }
@@ -129,6 +128,9 @@ void wifi_manager_init(void) {
     sta_netif = esp_netif_create_default_wifi_sta();
  
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    cfg.static_tx_buf_num = 32;
+    cfg.dynamic_tx_buf_num = 64;
+    cfg.cache_tx_buf_num = 64;
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
  
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
@@ -176,7 +178,7 @@ void wifi_manager_init(void) {
     esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
 
     ESP_ERROR_CHECK(esp_wifi_start());
-    ESP_ERROR_CHECK(esp_wifi_connect());
+    esp_wifi_set_ps(WIFI_PS_NONE);
 
     // Linear max TX power (80 = 20.0 dBm) to prevent PA saturation / RF clipping
     esp_wifi_set_max_tx_power(80);
