@@ -1,4 +1,4 @@
-#include "command_router.h"
+﻿#include "command_router.h"
 #include "acquisition.h"
 #include "cJSON.h"
 #include "device_manager.h"
@@ -120,7 +120,11 @@ void command_router_dispatch(const char *payload, size_t len) {
     if (device_manager_get_state() != DEVICE_STATE_IDLE) {
       ESP_LOGE(TAG, "Cannot run self-test: Device is not IDLE");
     } else {
-      acquisition_perform_self_test();
+      acq_self_test_result_t st = acquisition_perform_self_test();
+      const char *state = device_manager_get_state_string();
+      int rssi = wifi_manager_get_rssi();
+      mqtt_manager_publish_status(state, rssi);
+      ESP_LOGI(TAG, "Self-test complete (%s), published fresh status immediately", st.passed ? "PASS" : "FAIL");
     }
   }
   // ---- CALIBRATE ----
@@ -135,11 +139,18 @@ void command_router_dispatch(const char *payload, size_t len) {
       } else {
         acquisition_perform_calibration();
       }
+      const char *state = device_manager_get_state_string();
+      int rssi = wifi_manager_get_rssi();
+      mqtt_manager_publish_status(state, rssi);
+      ESP_LOGI(TAG, "Calibration complete, published fresh status immediately");
     }
   }
   // ---- GET_CAL / GET_CALIBRATION ----
   else if (strcmp(start, "GET_CAL") == 0 || strcmp(start, "GET_CALIBRATION") == 0) {
-    ESP_LOGI(TAG, "Calibration offsets requested");
+    ESP_LOGI(TAG, "Calibration offsets requested, publishing status immediately");
+    const char *state = device_manager_get_state_string();
+    int rssi = wifi_manager_get_rssi();
+    mqtt_manager_publish_status(state, rssi);
   }
   // ---- OTA ----
   else if (strncmp(start, "OTA ", 4) == 0) {
@@ -368,3 +379,4 @@ void command_router_dispatch_config(const char *payload, size_t len) {
 
   cJSON_Delete(root);
 }
+

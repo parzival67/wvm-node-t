@@ -1,4 +1,4 @@
-#include "mqtt_manager.h"
+﻿#include "mqtt_manager.h"
 #include "command_router.h"
 #include "config_defaults.h"
 #include "esp_log.h"
@@ -8,6 +8,8 @@
 #include "nvs_config.h"
 #include "wifi_manager.h"
 #include "acquisition.h"
+#include "ota_manager.h"
+#include "esp_app_desc.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -86,10 +88,13 @@ void mqtt_manager_publish_status(const char *state, int rssi) {
   uint16_t fstat = 0;
   acquisition_get_reg_dump(&c1, &fc3, &fc4, &st, &fstat);
 
-  char json_payload[384];
+  const esp_app_desc_t *app_desc = esp_app_get_description();
+  const char *fw_ver = (app_desc && app_desc->version[0]) ? app_desc->version : "v1.2.0";
+
+  char json_payload[448];
   snprintf(json_payload, sizeof(json_payload),
-           "{\"state\":\"%s\",\"rssi\":%d,\"ip\":\"%s\",\"port\":%d,\"cal_x\":%.2f,\"cal_y\":%.2f,\"cal_z\":%.2f,\"cal_active\":%s,\"pkts\":%lu,\"samples\":%lu,\"q\":%u,\"lvl\":%u,\"err\":%d,\"s_ret\":%ld,\"c1\":%u,\"fc3\":%u,\"fc4\":%u,\"st\":%u,\"fstat\":%u,\"rst\":%d}",
-           state, rssi, ip_str, port, cal_x, cal_y, cal_z, cal_active ? "true" : "false",
+           "{\"state\":\"%s\",\"rssi\":%d,\"ip\":\"%s\",\"port\":%d,\"firmware\":\"%s\",\"cal_x\":%.2f,\"cal_y\":%.2f,\"cal_z\":%.2f,\"cal_active\":%s,\"pkts\":%lu,\"samples\":%lu,\"q\":%u,\"lvl\":%u,\"err\":%d,\"s_ret\":%ld,\"c1\":%u,\"fc3\":%u,\"fc4\":%u,\"st\":%u,\"fstat\":%u,\"rst\":%d}",
+           state, rssi, ip_str, port, fw_ver, cal_x, cal_y, cal_z, cal_active ? "true" : "false",
            (unsigned long)pkts, (unsigned long)samples, (unsigned)q_len, (unsigned)last_lvl, last_err, (long)s_ret,
            (unsigned)c1, (unsigned)fc3, (unsigned)fc4, (unsigned)st, (unsigned)fstat, (int)esp_reset_reason());
   esp_mqtt_client_publish(mqtt_client, topic_status, json_payload, 0, 1, 0);
@@ -147,11 +152,15 @@ void mqtt_manager_update_broker(const char *new_ip) {
   }
 
   if (strcmp(current_ip, new_ip) == 0) {
-    if (!mqtt_connected && mqtt_client != NULL) {
-      ESP_LOGI(TAG, "Broker IP unchanged (%s) but MQTT disconnected. Reconnecting...", new_ip);
-      esp_mqtt_client_reconnect(mqtt_client);
+    if (!mqtt_connected) {
+      if (mqtt_client != NULL) {
+        ESP_LOGI(TAG, "Broker IP unchanged (%s) but MQTT disconnected. Reconnecting...", new_ip);
+        esp_mqtt_client_reconnect(mqtt_client);
+        return;
+      }
+    } else {
+      return;
     }
-    return;
   }
 
   ESP_LOGI(TAG, "New broker discovered: %s (Current: %s). Updating configuration...", new_ip, current_ip);
@@ -317,3 +326,4 @@ void mqtt_manager_init(void) {
   xTaskCreate(mqtt_status_task, "MQTTStatus", 4096, NULL, 2, NULL);
   xTaskCreate(mqtt_discovery_task, "MQTTDiscovery", 4096, NULL, 3, NULL);
 }
+
