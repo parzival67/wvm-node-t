@@ -544,7 +544,7 @@ void transmission_task(void *pvParameters) {
 
         g_debug_sendto_err = errno;
         retries++;
-        if (retries > 50) {
+        if (retries > 12) {
           ESP_LOGW(TAG, "sendto buffer congested (errno=%d), dropping pkt seq=%lu", errno, (unsigned long)pkt.seq);
           break;
         }

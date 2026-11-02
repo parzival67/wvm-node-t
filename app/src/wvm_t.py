@@ -1008,8 +1008,8 @@ def udp_thread():
                 elapsed_wait = time.time() - reorder_buffer[oldest_seq][4]
                 max_diff = max((k - expected_seq) & 0xFFFFFFFF for k in reorder_buffer.keys())
 
-                # Allow 45ms (~6 packets) for Wi-Fi MAC layer retransmission, OR buffer depth limit (10 pkts)
-                if elapsed_wait >= 0.045 or len(reorder_buffer) >= 10 or max_diff >= 16:
+                # Allow 120ms (~16 packets) for Wi-Fi MAC layer jitter/retransmission, OR buffer depth limit (24 pkts)
+                if elapsed_wait >= 0.120 or len(reorder_buffer) >= 24 or max_diff >= 32:
                     gap = (oldest_seq - expected_seq) & 0xFFFFFFFF
                     if gap > 0:
                         lost_packets_counter += gap
