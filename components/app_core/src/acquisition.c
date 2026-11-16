@@ -181,13 +181,18 @@ void acquisition_init(void) {
 }
 
 void acquisition_start_streaming(const char *target_ip, uint16_t target_port) {
-  if (streaming_enabled) {
-    return;
-  }
-
   // Sanitize target IP & port with NVS fallbacks
   const char *ip_to_use = (target_ip && strlen(target_ip) > 0) ? target_ip : g_device_config.udp_target_ip;
   uint16_t port_to_use = (target_port > 0) ? target_port : g_device_config.udp_port;
+
+  if (streaming_enabled) {
+    g_udp_dest.sin_family = AF_INET;
+    g_udp_dest.sin_port = htons(port_to_use);
+    g_udp_dest.sin_addr.s_addr = inet_addr(ip_to_use);
+    g_last_activity_us = esp_timer_get_time();
+    ESP_LOGI(TAG, "Streaming already active; updated destination to %s:%d", ip_to_use, port_to_use);
+    return;
+  }
 
   memset(&g_udp_dest, 0, sizeof(g_udp_dest));
   g_udp_dest.sin_family = AF_INET;

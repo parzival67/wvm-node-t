@@ -69,9 +69,9 @@ static void event_handler(void *arg, esp_event_base_t event_base,
                 nvs_config_save(&g_device_config);
                 mqtt_manager_update_broker(gw_str);
             } else {
-                // Connected to router/LAN network: gateway is a router, not the broker.
-                // Wait for discovery beacon (WVM_BROKER:<ip>) on UDP port 12344
-                ESP_LOGI(TAG, "Connected to network (GW: %s). Waiting for WVM Aggregator beacon on port 12344...", gw_str);
+                // Connected to router/LAN network: connect to configured broker
+                ESP_LOGI(TAG, "Connected to network (GW: %s). Connecting to configured broker %s...", gw_str, broker_host);
+                mqtt_manager_on_ip_acquired();
             }
         }
     }

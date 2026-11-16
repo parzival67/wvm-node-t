@@ -62,10 +62,6 @@ const char* device_manager_get_state_string(void) {
 }
 
 void device_manager_start_streaming(const char *target_ip, uint16_t target_port) {
-    if (current_state == DEVICE_STATE_STREAMING) {
-        return;
-    }
-    
     // Disable WiFi power save during streaming for max throughput
     wifi_manager_set_power_save(false);
     

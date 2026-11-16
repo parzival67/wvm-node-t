@@ -1,4 +1,4 @@
-﻿#include "command_router.h"
+#include "command_router.h"
 #include "acquisition.h"
 #include "cJSON.h"
 #include "device_manager.h"
@@ -59,6 +59,9 @@ void command_router_dispatch(const char *payload, size_t len) {
     return;
   }
   start += passkey_len + 1; // Advance past passkey and space
+  while (*start && *start <= ' ') {
+    start++;
+  }
 
   ESP_LOGI(TAG, "Received command: '%s'", start);
 
